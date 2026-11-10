@@ -1,15 +1,23 @@
 
 import os
 import re
+import ssl
 from pathlib import Path
 
 from dotenv import load_dotenv
 from groq import Groq
+import httpx
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File, Query
 from pydantic import BaseModel, Field
 
 from app.pipeline.retrieval import BM25Retriever, load_chunks
+from app.services.document_service import (
+    process_uploaded_pdf,
+    get_all_corpus_documents,
+    DocumentValidationError,
+)
+from app.services.graph_service import KnowledgeGraphService
 
 
 # --------------------------------------------------
@@ -52,6 +60,8 @@ app = FastAPI(
     version="1.2.0",
 )
 
+graph_service = KnowledgeGraphService()
+
 
 # --------------------------------------------------
 # 4. REQUEST MODEL
@@ -60,6 +70,11 @@ app = FastAPI(
 class RetrieveRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=20)
+
+
+class IngestGraphRequest(BaseModel):
+    paper_id: str | None = None
+    reingest_all: bool = False
 
 
 # --------------------------------------------------
@@ -248,6 +263,23 @@ def extract_citations(answer, evidence_map):
     return citations, invalid_ids
 
 
+def create_groq_client(api_key: str):
+    """
+    Initialize Groq client with system SSL context to support environments
+    with enterprise certificates or antivirus SSL scanning.
+    """
+
+    try:
+        ssl_context = ssl.create_default_context()
+        http_client = httpx.Client(
+            verify=ssl_context,
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
+        return Groq(api_key=api_key, http_client=http_client)
+    except TypeError:
+        return Groq(api_key=api_key)
+
+
 # --------------------------------------------------
 # 7. HOME ENDPOINT
 # --------------------------------------------------
@@ -372,7 +404,7 @@ def ask_question(request: RetrieveRequest):
 
     try:
 
-        client = Groq(api_key=api_key)
+        client = create_groq_client(api_key)
 
         response = client.chat.completions.create(
 
@@ -519,9 +551,12 @@ def ask_question(request: RetrieveRequest):
 
     except Exception as error:
 
+        cause = getattr(error, "__cause__", None)
+        cause_msg = f" (cause: {type(cause).__name__}: {cause})" if cause else ""
+
         print(
             f"Groq request failed: "
-            f"{type(error).__name__}: {error}"
+            f"{type(error).__name__}: {error}{cause_msg}"
         )
 
         raise HTTPException(
@@ -530,4 +565,211 @@ def ask_question(request: RetrieveRequest):
                 f"Groq request failed: "
                 f"{type(error).__name__}"
             ),
+        )
+
+
+# --------------------------------------------------
+# 11. PDF UPLOAD ENDPOINT
+# --------------------------------------------------
+
+@app.post("/upload")
+async def upload_pdf(file: UploadFile = File(...)):
+    """Upload and process a research paper PDF."""
+    global chunks, retriever
+
+    filename = file.filename or "uploaded_paper.pdf"
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid file type. Only PDF documents are supported.",
+        )
+
+    try:
+        file_bytes = await file.read()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to read uploaded file: {exc}",
+        )
+
+    try:
+        result = process_uploaded_pdf(
+            file_bytes=file_bytes,
+            original_filename=filename,
+            project_root=PROJECT_ROOT,
+        )
+    except DocumentValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error processing document: {exc}",
+        )
+
+    # If it is a new paper, update in-memory BM25 index and chunks immediately
+    graph_status = "skipped_offline"
+    if not result.is_duplicate:
+        chunks.extend(result.chunks)
+        retriever = BM25Retriever(chunks)
+
+        # Attempt graph ingestion if Neo4j is connected
+        conn = graph_service.check_connection()
+        if conn.get("connected"):
+            try:
+                from app.services.document_service import load_json_data
+                data_dir = PROJECT_ROOT / "data"
+                extracted_db = load_json_data(data_dir / "extracted_pages.json")
+                for p in extracted_db.get("papers", []):
+                    if p.get("paper_id") == result.paper_id:
+                        graph_service.ingest_paper(p, [c.to_dict() for c in result.chunks])
+                        graph_status = "synced"
+                        break
+            except Exception as g_exc:
+                graph_status = f"failed: {g_exc}"
+        else:
+            graph_status = "neo4j_offline"
+    else:
+        graph_status = "already_indexed"
+
+    return {
+        "status": result.status,
+        "paper_id": result.paper_id,
+        "title": result.title,
+        "filename": result.filename,
+        "arxiv_id": result.arxiv_id,
+        "version": result.version,
+        "page_count": result.page_count,
+        "non_empty_page_count": result.non_empty_page_count,
+        "chunk_count": result.chunk_count,
+        "is_duplicate": result.is_duplicate,
+        "message": result.message,
+        "graph_ingestion_status": graph_status,
+    }
+
+
+# --------------------------------------------------
+# 12. CORPUS LIBRARY ENDPOINT
+# --------------------------------------------------
+
+@app.get("/papers")
+def list_papers():
+    """Return all indexed papers in the research corpus with real document statistics."""
+    corpus_papers = get_all_corpus_documents(PROJECT_ROOT)
+    return {
+        "papers": corpus_papers,
+        "total_papers": len(corpus_papers),
+        "total_chunks": len(chunks),
+    }
+
+
+# --------------------------------------------------
+# 13. KNOWLEDGE GRAPH ENDPOINTS
+# --------------------------------------------------
+
+@app.get("/graph/health")
+def graph_health():
+    """Check Neo4j database connection health."""
+    return graph_service.check_connection()
+
+
+@app.get("/graph/stats")
+def graph_stats():
+    """Return node and relationship statistics from Neo4j."""
+    conn = graph_service.check_connection()
+    if not conn.get("connected"):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": "Neo4j graph database is not connected.",
+                "connection": conn,
+            },
+        )
+    try:
+        return graph_service.get_stats()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Neo4j query error: {exc}",
+        )
+
+
+@app.get("/graph/data")
+def graph_data(
+    paper_id: str | None = Query(default=None),
+    node_type: str | None = Query(default=None),
+    limit: int = Query(default=150, ge=1, le=500),
+    skip: int = Query(default=0, ge=0),
+):
+    """Retrieve nodes and edges for research graph visualization."""
+    conn = graph_service.check_connection()
+    if not conn.get("connected"):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": "Neo4j graph database is not connected.",
+                "connection": conn,
+            },
+        )
+    try:
+        return graph_service.get_graph_data(
+            paper_id=paper_id,
+            node_type=node_type,
+            limit=limit,
+            skip=skip,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Neo4j query error: {exc}",
+        )
+
+
+@app.get("/graph/node/{node_id}")
+def graph_node_details(node_id: str):
+    """Retrieve details for a specific graph node and its neighbors."""
+    conn = graph_service.check_connection()
+    if not conn.get("connected"):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": "Neo4j graph database is not connected.",
+                "connection": conn,
+            },
+        )
+    try:
+        details = graph_service.get_node_details(node_id)
+        if details is None:
+            raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found.")
+        return details
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Neo4j query error: {exc}",
+        )
+
+
+@app.post("/graph/ingest")
+def trigger_graph_ingest(request: IngestGraphRequest | None = None):
+    """Trigger ingestion of corpus papers into Neo4j graph database."""
+    conn = graph_service.check_connection()
+    if not conn.get("connected"):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "message": "Cannot ingest into Neo4j: database is not connected.",
+                "connection": conn,
+            },
+        )
+    try:
+        result = graph_service.ingest_corpus(PROJECT_ROOT)
+        return result
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Graph ingestion failed: {exc}",
         )

@@ -9,3 +9,12 @@ __pycache__/
 .coverage.*
 htmlcov/
 coverage.xml
+
+# Dependencies
+frontend/node_modules/
+frontend/dist/
+
+
+# TypeScript build cache
+*.tsbuildinfo
+
