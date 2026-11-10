@@ -1,3 +1,4 @@
+
 """PDF text extraction for The Relay.
 
 This module provides a small, dependency-light API around PyMuPDF (``fitz``).
@@ -16,20 +17,23 @@ from pathlib import Path
 from typing import Any
 import warnings
 
+
 with warnings.catch_warnings():
-    # PyMuPDF 2.x still ships the legacy ``fitz`` import name but warns about
-    # its future removal. Prefer it for compatibility, and fall back to the
-    # modern package name on installations where ``fitz`` is unavailable.
     warnings.filterwarnings(
         "ignore",
         message="The `fitz` API is deprecated",
         category=FutureWarning,
     )
+
     try:
         import fitz  # type: ignore[import-not-found]
-    except ImportError:  # pragma: no cover - depends on installed PyMuPDF build
+    except ImportError:  # pragma: no cover
         import pymupdf as fitz  # type: ignore[no-redef]
 
+
+# --------------------------------------------------
+# 1. CUSTOM EXCEPTIONS
+# --------------------------------------------------
 
 class PDFExtractionError(Exception):
     """Base error raised when a PDF cannot be extracted."""
@@ -47,18 +51,13 @@ class PDFPageExtractionError(PDFExtractionError):
     """Raised when text extraction fails for a specific page."""
 
 
+# --------------------------------------------------
+# 2. PAPER METADATA
+# --------------------------------------------------
+
 @dataclass(frozen=True)
 class PaperMetadata:
-    """Identifying information for a single paper.
-
-    Attributes:
-        paper_id: Stable identifier used inside The Relay.
-        title: Human-readable paper title.
-        arxiv_id: arXiv identifier without a version suffix (for example
-            ``"1706.03762"``).
-        version: arXiv version number as an integer.
-        filename: PDF filename, including the ``.pdf`` extension.
-    """
+    """Identifying information for a single research paper."""
 
     paper_id: str
     title: str
@@ -67,19 +66,31 @@ class PaperMetadata:
     filename: str
 
     def __post_init__(self) -> None:
-        if not self.paper_id.strip():
-            raise ValueError("paper_id must not be empty")
-        if not self.title.strip():
-            raise ValueError("title must not be empty")
-        if not self.arxiv_id.strip():
-            raise ValueError("arxiv_id must not be empty")
-        if not isinstance(self.version, int) or self.version < 1:
+        string_fields = {
+            "paper_id": self.paper_id,
+            "title": self.title,
+            "arxiv_id": self.arxiv_id,
+            "filename": self.filename,
+        }
+
+        for field_name, value in string_fields.items():
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(
+                    f"{field_name} must be a non-empty string"
+                )
+
+        if (
+            not isinstance(self.version, int)
+            or isinstance(self.version, bool)
+            or self.version < 1
+        ):
             raise ValueError("version must be a positive integer")
+
         if not self.filename.lower().endswith(".pdf"):
             raise ValueError("filename must end with '.pdf'")
 
     def to_dict(self) -> dict[str, Any]:
-        """Return the metadata as a JSON-serializable dictionary."""
+        """Return metadata as a JSON-serializable dictionary."""
 
         return {
             "paper_id": self.paper_id,
@@ -90,21 +101,20 @@ class PaperMetadata:
         }
 
 
+# --------------------------------------------------
+# 3. EXTRACTED PAGE
+# --------------------------------------------------
+
 @dataclass(frozen=True)
 class ExtractedPage:
-    """Text extracted from one PDF page.
-
-    Attributes:
-        page_number: Original 1-based page number in the PDF.
-        text: Text exactly as returned by PyMuPDF.
-    """
+    """Text extracted from one PDF page."""
 
     page_number: int
     text: str
 
     @property
     def char_count(self) -> int:
-        """Number of characters in the extracted page text."""
+        """Return the number of characters in the extracted text."""
 
         return len(self.text)
 
@@ -118,113 +128,165 @@ class ExtractedPage:
         }
 
 
+# --------------------------------------------------
+# 4. EXTRACTED PAPER
+# --------------------------------------------------
+
 @dataclass(frozen=True)
 class ExtractedPaper:
-    """A paper together with its per-page extracted text."""
+    """A research paper together with its extracted page text."""
 
     metadata: PaperMetadata
     pages: tuple[ExtractedPage, ...]
 
     @property
     def page_count(self) -> int:
-        """Total number of pages in the PDF."""
+        """Return the total number of extracted pages."""
 
         return len(self.pages)
 
     @property
     def non_empty_page_count(self) -> int:
-        """Number of pages whose extracted text is not only whitespace."""
+        """Count pages containing non-whitespace text."""
 
-        return sum(1 for page in self.pages if page.text.strip())
+        return sum(
+            1 for page in self.pages
+            if page.text.strip()
+        )
 
     @property
     def total_characters(self) -> int:
-        """Total character count across all extracted page text."""
+        """Return total characters across all extracted pages."""
 
-        return sum(page.char_count for page in self.pages)
+        return sum(
+            page.char_count for page in self.pages
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        """Return the paper and its pages as a JSON-serializable dictionary."""
+        """Return the paper and its pages as a dictionary."""
 
         data = self.metadata.to_dict()
+
         data.update(
             {
                 "page_count": self.page_count,
                 "non_empty_page_count": self.non_empty_page_count,
                 "total_characters": self.total_characters,
-                "pages": [page.to_dict() for page in self.pages],
+                "pages": [
+                    page.to_dict()
+                    for page in self.pages
+                ],
             }
         )
+
         return data
 
 
-def extract_pdf(pdf_path: str | Path, metadata: PaperMetadata) -> ExtractedPaper:
+# --------------------------------------------------
+# 5. PDF EXTRACTION
+# --------------------------------------------------
+
+def extract_pdf(
+    pdf_path: str | Path,
+    metadata: PaperMetadata,
+) -> ExtractedPaper:
     """Extract every page of a PDF without altering its text.
 
     Args:
-        pdf_path: Path to the PDF file to read.
-        metadata: Paper metadata to attach to the extraction result.
+        pdf_path: Path to the PDF file.
+        metadata: Metadata associated with the research paper.
 
     Returns:
-        An :class:`ExtractedPaper` containing one page per PDF page, numbered
-        starting at 1.
+        An ExtractedPaper containing the extracted text.
 
     Raises:
-        PDFFileNotFoundError: The path does not exist or is not a file.
-        InvalidPDFError: The file cannot be opened, is encrypted, or has no
-            pages.
-        PDFPageExtractionError: Text extraction fails for a particular page.
+        PDFFileNotFoundError:
+            If the path does not exist or is not a file.
+
+        InvalidPDFError:
+            If the PDF cannot be opened, is password-protected,
+            or contains no pages.
+
+        PDFPageExtractionError:
+            If extraction fails for an individual page.
     """
 
     path = Path(pdf_path)
 
+    # Validate the input path.
     if not path.exists():
         raise PDFFileNotFoundError(
-            f"PDF file not found: {path} (paper: {metadata.title!r})"
-        )
-    if not path.is_file():
-        raise PDFFileNotFoundError(
-            f"PDF path is not a file: {path} (paper: {metadata.title!r})"
+            f"PDF file not found: {path} "
+            f"(paper: {metadata.title!r})"
         )
 
+    if not path.is_file():
+        raise PDFFileNotFoundError(
+            f"PDF path is not a file: {path} "
+            f"(paper: {metadata.title!r})"
+        )
+
+    # Open the PDF document.
     try:
         document = fitz.open(path)
-    except Exception as exc:  # PyMuPDF raises several exception types here.
+
+    except Exception as exc:
         raise InvalidPDFError(
-            f"Could not open PDF {path} for paper {metadata.title!r}: {exc}"
+            f"Could not open PDF {path} "
+            f"for paper {metadata.title!r}: {exc}"
         ) from exc
 
     try:
+        # Reject password-protected documents.
         if document.needs_pass:
             raise InvalidPDFError(
-                f"PDF is password-protected and cannot be extracted: {path} "
+                f"PDF is password-protected and cannot be extracted: "
+                f"{path} (paper: {metadata.title!r})"
+            )
+
+        # Reject empty documents.
+        if document.page_count < 1:
+            raise InvalidPDFError(
+                f"PDF contains no pages: {path} "
                 f"(paper: {metadata.title!r})"
             )
 
-        if document.page_count < 1:
-            raise InvalidPDFError(
-                f"PDF contains no pages: {path} (paper: {metadata.title!r})"
-            )
+        extracted_pages: list[ExtractedPage] = []
 
-        pages: list[ExtractedPage] = []
+        # Extract every page independently.
         for page_index in range(document.page_count):
             page_number = page_index + 1
+
             try:
                 page = document.load_page(page_index)
                 text = page.get_text("text")
+
             except Exception as exc:
                 raise PDFPageExtractionError(
-                    f"Failed to extract text from {path} page {page_number}: {exc}"
+                    f"Failed to extract text from {path} "
+                    f"page {page_number}: {exc}"
                 ) from exc
 
+            # Ensure PyMuPDF returned text.
             if not isinstance(text, str):
                 raise PDFPageExtractionError(
-                    f"Extraction returned non-text data from {path} page "
-                    f"{page_number}: {type(text).__name__}"
+                    f"Extraction returned non-text data from "
+                    f"{path} page {page_number}: "
+                    f"{type(text).__name__}"
                 )
 
-            pages.append(ExtractedPage(page_number=page_number, text=text))
+            extracted_pages.append(
+                ExtractedPage(
+                    page_number=page_number,
+                    text=text,
+                )
+            )
 
-        return ExtractedPaper(metadata=metadata, pages=tuple(pages))
+        return ExtractedPaper(
+            metadata=metadata,
+            pages=tuple(extracted_pages),
+        )
+
     finally:
+        # Always close the PDF, including when extraction fails.
         document.close()

@@ -1,12 +1,8 @@
+
 """Baseline keyword retrieval for The Relay.
 
-This module implements a transparent BM25 ranking baseline over the chunks
-produced by ``app.services.chunker``. It uses no embeddings, no reranking, and
-no external API calls.
-
-Retrieval tokenization normalizes text to lowercase alphanumeric terms and
-removes a small English stopword list. Chunk token counts are separate: they
-use the whitespace approximation documented in ``chunker.py``.
+Implements transparent BM25 ranking with additional paper-title relevance.
+No embeddings, reranking, or external API calls are used.
 """
 
 from __future__ import annotations
@@ -25,6 +21,12 @@ from app.services.chunker import Chunk
 DEFAULT_TOP_K = 5
 DEFAULT_K1 = 1.5
 DEFAULT_B = 0.75
+
+# Additional relevance weight when query terms match a paper title.
+TITLE_MATCH_WEIGHT = 3.5
+
+# Additional weight when the complete normalized title appears in the query.
+EXACT_TITLE_MATCH_WEIGHT = 2.0
 
 _TERM_PATTERN = re.compile(r"[a-z0-9]+")
 
@@ -80,11 +82,7 @@ class RetrievalResult:
 
 
 def tokenize_for_retrieval(text: str) -> list[str]:
-    """Normalize text into lowercase terms for BM25 scoring.
-
-    Terms shorter than two characters and common English stopwords are
-    removed. This affects retrieval matching only, never the stored chunk text.
-    """
+    """Normalize text into lowercase alphanumeric retrieval terms."""
 
     return [
         term
@@ -93,15 +91,14 @@ def tokenize_for_retrieval(text: str) -> list[str]:
     ]
 
 
-class BM25Retriever:
-    """A deterministic BM25 index over chunk text.
+def normalize_title_phrase(text: str) -> str:
+    """Normalize text while preserving stopwords for title phrase matching."""
 
-    Args:
-        chunks: Chunk objects or chunk dictionaries loaded from
-            ``data/chunks.json``.
-        k1: BM25 term-frequency saturation parameter.
-        b: BM25 document-length normalization parameter.
-    """
+    return " ".join(_TERM_PATTERN.findall(text.lower()))
+
+
+class BM25Retriever:
+    """A deterministic BM25 index with paper-title relevance boosting."""
 
     def __init__(
         self,
@@ -117,17 +114,35 @@ class BM25Retriever:
 
         self.k1 = k1
         self.b = b
+
         self.chunks: tuple[Chunk, ...] = tuple(
             chunk if isinstance(chunk, Chunk) else Chunk.from_dict(chunk)
             for chunk in chunks
         )
 
+        # Index chunk text for normal BM25 scoring.
         self._doc_tokens = [
-            tokenize_for_retrieval(chunk.text) for chunk in self.chunks
+            tokenize_for_retrieval(chunk.text)
+            for chunk in self.chunks
         ]
-        self._doc_lengths = [len(tokens) for tokens in self._doc_tokens]
+
+        self._doc_lengths = [
+            len(tokens) for tokens in self._doc_tokens
+        ]
+
         self._term_frequencies = [
             Counter(tokens) for tokens in self._doc_tokens
+        ]
+
+        # Keep paper titles separately for title relevance scoring.
+        self._title_tokens = [
+            set(tokenize_for_retrieval(chunk.title))
+            for chunk in self.chunks
+        ]
+
+        self._normalized_titles = [
+            normalize_title_phrase(chunk.title)
+            for chunk in self.chunks
         ]
 
         self._avg_doc_length = (
@@ -137,16 +152,54 @@ class BM25Retriever:
         )
 
         document_frequencies: Counter[str] = Counter()
+
         for tokens in self._doc_tokens:
             document_frequencies.update(set(tokens))
 
         document_count = len(self.chunks)
+
         self._idf = {
             term: math.log(
-                1.0 + (document_count - frequency + 0.5) / (frequency + 0.5)
+                1.0
+                + (document_count - frequency + 0.5)
+                / (frequency + 0.5)
             )
             for term, frequency in document_frequencies.items()
         }
+
+    def _calculate_title_boost(
+        self,
+        query_terms: set[str],
+        normalized_query: str,
+        index: int,
+    ) -> float:
+        """Calculate additional relevance from matching a paper title."""
+
+        title_terms = self._title_tokens[index]
+
+        if not title_terms:
+            return 0.0
+
+        matching_terms = query_terms.intersection(title_terms)
+
+        if not matching_terms:
+            return 0.0
+
+        # Reward queries that identify a particular paper by its title.
+        title_coverage = len(matching_terms) / len(title_terms)
+
+        boost = TITLE_MATCH_WEIGHT * title_coverage
+
+        normalized_title = self._normalized_titles[index]
+
+        # Give an additional boost when the complete title appears.
+        if (
+            normalized_title
+            and normalized_title in normalized_query
+        ):
+            boost += EXACT_TITLE_MATCH_WEIGHT
+
+        return boost
 
     def search(
         self,
@@ -155,52 +208,66 @@ class BM25Retriever:
         top_k: int = DEFAULT_TOP_K,
         min_score: float = 0.0,
     ) -> list[RetrievalResult]:
-        """Return the highest-scoring chunks for a query.
-
-        Args:
-            query: Natural-language question or keywords.
-            top_k: Maximum number of results to return.
-            min_score: Results must have a score strictly greater than this
-                value. The default returns only chunks with positive evidence.
-
-        Returns:
-            Ranked results. An empty query, an empty index, or a query with no
-            matching terms returns an empty list.
-        """
+        """Return the highest-scoring chunks for a query."""
 
         if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 1:
             raise ValueError("top_k must be a positive integer")
 
         query_terms = tokenize_for_retrieval(query)
+
         if not query_terms or not self.chunks:
             return []
 
         unique_query_terms = list(dict.fromkeys(query_terms))
+        query_term_set = set(unique_query_terms)
+
+        normalized_query = normalize_title_phrase(query)
+
         results: list[RetrievalResult] = []
 
         for index, chunk in enumerate(self.chunks):
             doc_length = self._doc_lengths[index]
             term_frequencies = self._term_frequencies[index]
+
             score = 0.0
 
+            # Original BM25 text relevance calculation.
             for term in unique_query_terms:
                 frequency = term_frequencies.get(term, 0)
+
                 if frequency == 0:
                     continue
 
                 idf = self._idf.get(term, 0.0)
+
                 if idf <= 0.0:
                     continue
 
-                length_norm = 1.0 - self.b + self.b * (
-                    doc_length / self._avg_doc_length
-                )
+                length_norm = 1.0
+
+                if self._avg_doc_length > 0.0:
+                    length_norm = (
+                        1.0 - self.b
+                        + self.b * (doc_length / self._avg_doc_length)
+                    )
+
                 denominator = frequency + self.k1 * length_norm
+
+                if denominator <= 0.0:
+                    continue
+
                 score += (
                     idf
                     * (frequency * (self.k1 + 1.0))
                     / denominator
                 )
+
+            # Additional relevance based on the paper's title.
+            score += self._calculate_title_boost(
+                query_term_set,
+                normalized_query,
+                index,
+            )
 
             if score > min_score:
                 results.append(
@@ -218,7 +285,10 @@ class BM25Retriever:
                     )
                 )
 
-        results.sort(key=lambda result: (-result.score, result.chunk_id))
+        results.sort(
+            key=lambda result: (-result.score, result.chunk_id)
+        )
+
         return results[:top_k]
 
 
@@ -231,25 +301,28 @@ def retrieve(
     k1: float = DEFAULT_K1,
     b: float = DEFAULT_B,
 ) -> list[RetrievalResult]:
-    """Convenience function for one BM25 query over a chunk collection."""
+    """Convenience function for one BM25 query."""
 
     retriever = BM25Retriever(chunks, k1=k1, b=b)
-    return retriever.search(query, top_k=top_k, min_score=min_score)
+
+    return retriever.search(
+        query,
+        top_k=top_k,
+        min_score=min_score,
+    )
 
 
 def load_chunks(path: str | Path) -> list[Chunk]:
-    """Load chunks from ``data/chunks.json``.
-
-    Raises:
-        RetrievalError: The file cannot be read or has an invalid structure.
-    """
+    """Load chunks from data/chunks.json."""
 
     chunks_path = Path(path)
 
     try:
         raw = chunks_path.read_text(encoding="utf-8")
     except OSError as exc:
-        raise RetrievalError(f"Could not read chunks from {chunks_path}: {exc}") from exc
+        raise RetrievalError(
+            f"Could not read chunks from {chunks_path}: {exc}"
+        ) from exc
 
     try:
         payload = json.loads(raw)
@@ -260,14 +333,22 @@ def load_chunks(path: str | Path) -> list[Chunk]:
         ) from exc
 
     if not isinstance(payload, Mapping):
-        raise RetrievalError(f"Expected a JSON object at the root of {chunks_path}")
+        raise RetrievalError(
+            f"Expected a JSON object at the root of {chunks_path}"
+        )
 
     chunk_entries = payload.get("chunks")
+
     if not isinstance(chunk_entries, list):
-        raise RetrievalError(f"Expected a 'chunks' list in {chunks_path}")
+        raise RetrievalError(
+            f"Expected a 'chunks' list in {chunks_path}"
+        )
 
     try:
-        return [Chunk.from_dict(entry) for entry in chunk_entries]
+        return [
+            Chunk.from_dict(entry)
+            for entry in chunk_entries
+        ]
     except Exception as exc:
         raise RetrievalError(
             f"Invalid chunk entry in {chunks_path}: {exc}"

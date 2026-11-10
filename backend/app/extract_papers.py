@@ -1,3 +1,4 @@
+
 """Extract text from the three required papers in The Relay.
 
 This script reads the PDF files in ``papers/``, extracts every page with
@@ -65,12 +66,7 @@ PAPER_SPECS: tuple[PaperMetadata, ...] = (
 
 
 def validate_required_papers() -> None:
-    """Stop with a clear error if any required PDF is missing.
-
-    Raises:
-        PDFFileNotFoundError: One or more required PDF files are absent from
-            the ``papers/`` directory.
-    """
+    """Stop with a clear error if any required PDF is missing."""
 
     missing = [
         spec.filename
@@ -86,18 +82,12 @@ def validate_required_papers() -> None:
 
 
 def extract_all_papers() -> list[ExtractedPaper]:
-    """Extract every page from every required paper.
-
-    Returns:
-        Extracted paper objects in the same order as :data:`PAPER_SPECS`.
-
-    Raises:
-        PDFExtractionError: A required paper is missing or cannot be read.
-    """
+    """Extract every page from every required paper."""
 
     validate_required_papers()
 
     extracted: list[ExtractedPaper] = []
+
     for spec in PAPER_SPECS:
         pdf_path = PAPERS_DIR / spec.filename
         print(f"Extracting: {spec.title} ({spec.filename})")
@@ -113,11 +103,7 @@ def build_output(papers: list[ExtractedPaper]) -> dict[str, Any]:
 
 
 def save_output(papers: list[ExtractedPaper], output_path: Path) -> None:
-    """Write extracted papers to a UTF-8 JSON file.
-
-    Raises:
-        PDFExtractionError: The output directory or file cannot be written.
-    """
+    """Write extracted papers to a UTF-8 JSON file."""
 
     payload = build_output(papers)
 
@@ -156,6 +142,7 @@ def main() -> int:
         papers = extract_all_papers()
         save_output(papers, OUTPUT_PATH)
         print_summary(papers, OUTPUT_PATH)
+
     except PDFExtractionError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -165,3 +152,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
