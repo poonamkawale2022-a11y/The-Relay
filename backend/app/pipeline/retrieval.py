@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
@@ -21,6 +21,17 @@ from app.services.chunker import Chunk
 DEFAULT_TOP_K = 5
 DEFAULT_K1 = 1.5
 DEFAULT_B = 0.75
+DEFAULT_MIN_SCORE = 0.0
+
+# Require at least this share of the query's content terms to appear in the
+# chunk or its paper title. This suppresses single-term coincidental matches.
+DEFAULT_MIN_QUERY_COVERAGE = 0.4
+
+# Cap how many chunks one paper can contribute when top_k is large.
+DEFAULT_MAX_PER_PAPER = 5
+
+# Token-set Jaccard threshold for treating two retrieved chunks as duplicates.
+DUPLICATE_JACCARD_THRESHOLD = 0.85
 
 # Additional relevance weight when query terms match a paper title.
 TITLE_MATCH_WEIGHT = 3.5
@@ -29,6 +40,11 @@ TITLE_MATCH_WEIGHT = 3.5
 EXACT_TITLE_MATCH_WEIGHT = 2.0
 
 _TERM_PATTERN = re.compile(r"[a-z0-9]+")
+
+_BOILERPLATE_PATTERN = re.compile(
+    r"(copyright|all rights reserved|permission to make|"
+    r"creative commons|arxiv:|preprint|license)"
+)
 
 _STOPWORDS = frozenset(
     """
@@ -95,6 +111,26 @@ def normalize_title_phrase(text: str) -> str:
     """Normalize text while preserving stopwords for title phrase matching."""
 
     return " ".join(_TERM_PATTERN.findall(text.lower()))
+
+
+def _is_near_duplicate(
+    left: RetrievalResult,
+    right: RetrievalResult,
+) -> bool:
+    """Return True when two results carry substantially the same text."""
+    if left.paper_id != right.paper_id or left.page_number != right.page_number:
+        return False
+    if left.chunk_id == right.chunk_id:
+        return True
+
+    left_tokens = set(tokenize_for_retrieval(left.text))
+    right_tokens = set(tokenize_for_retrieval(right.text))
+    if not left_tokens or not right_tokens:
+        return False
+
+    intersection = len(left_tokens & right_tokens)
+    union = len(left_tokens | right_tokens)
+    return intersection / union >= DUPLICATE_JACCARD_THRESHOLD
 
 
 class BM25Retriever:
@@ -206,12 +242,25 @@ class BM25Retriever:
         query: str,
         *,
         top_k: int = DEFAULT_TOP_K,
-        min_score: float = 0.0,
+        min_score: float = DEFAULT_MIN_SCORE,
+        min_query_coverage: float = DEFAULT_MIN_QUERY_COVERAGE,
+        max_per_paper: int | None = DEFAULT_MAX_PER_PAPER,
+        deduplicate: bool = True,
     ) -> list[RetrievalResult]:
-        """Return the highest-scoring chunks for a query."""
+        """Return the highest-scoring, sufficiently relevant chunks."""
 
         if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 1:
             raise ValueError("top_k must be a positive integer")
+
+        if not 0.0 <= min_query_coverage <= 1.0:
+            raise ValueError("min_query_coverage must be between 0 and 1")
+
+        if max_per_paper is not None and (
+            not isinstance(max_per_paper, int)
+            or isinstance(max_per_paper, bool)
+            or max_per_paper < 1
+        ):
+            raise ValueError("max_per_paper must be a positive integer or None")
 
         query_terms = tokenize_for_retrieval(query)
 
@@ -228,6 +277,14 @@ class BM25Retriever:
         for index, chunk in enumerate(self.chunks):
             doc_length = self._doc_lengths[index]
             term_frequencies = self._term_frequencies[index]
+
+            matching_terms = query_term_set & (
+                set(self._doc_tokens[index]) | self._title_tokens[index]
+            )
+            query_coverage = len(matching_terms) / len(query_term_set)
+
+            if query_coverage < min_query_coverage:
+                continue
 
             score = 0.0
 
@@ -289,7 +346,117 @@ class BM25Retriever:
             key=lambda result: (-result.score, result.chunk_id)
         )
 
+        if deduplicate:
+            unique_results: list[RetrievalResult] = []
+            for result in results:
+                if any(
+                    _is_near_duplicate(result, kept)
+                    for kept in unique_results
+                ):
+                    continue
+                unique_results.append(result)
+            results = unique_results
+
+        if max_per_paper is not None:
+            per_paper_counts: Counter[str] = Counter()
+            diverse_results: list[RetrievalResult] = []
+            for result in results:
+                if per_paper_counts[result.paper_id] >= max_per_paper:
+                    continue
+                diverse_results.append(result)
+                per_paper_counts[result.paper_id] += 1
+                if len(diverse_results) >= top_k:
+                    break
+            return diverse_results
+
         return results[:top_k]
+
+
+def _proximity_score(
+    text_tokens: Sequence[str],
+    query_terms: set[str],
+) -> float:
+    """Return a 0..1 score for how tightly query terms cluster in a chunk."""
+
+    if not text_tokens or not query_terms:
+        return 0.0
+
+    counts: Counter[str] = Counter()
+    covered = 0
+    left = 0
+    best_span: int | None = None
+    target = len(query_terms)
+
+    for right, token in enumerate(text_tokens):
+        if token in query_terms:
+            if counts[token] == 0:
+                covered += 1
+            counts[token] += 1
+
+        while covered == target:
+            span = right - left + 1
+            best_span = span if best_span is None else min(best_span, span)
+            left_token = text_tokens[left]
+            if left_token in query_terms:
+                counts[left_token] -= 1
+                if counts[left_token] == 0:
+                    covered -= 1
+            left += 1
+
+    if best_span is None:
+        return 0.0
+    return 1.0 / (1.0 + best_span / 10.0)
+
+
+def rerank_results(
+    query: str,
+    results: Sequence[RetrievalResult],
+    *,
+    top_k: int | None = None,
+) -> list[RetrievalResult]:
+    """Reorder BM25 candidates with lexical coverage, proximity, and noise penalties."""
+
+    query_terms = set(tokenize_for_retrieval(query))
+    if not query_terms or not results:
+        return list(results)[:top_k] if top_k is not None else list(results)
+
+    normalized_query = normalize_title_phrase(query)
+    named_paper_ids = {
+        result.paper_id
+        for result in results
+        if normalize_title_phrase(result.title)
+        and normalize_title_phrase(result.title) in normalized_query
+    }
+
+    reranked: list[RetrievalResult] = []
+    for result in results:
+        text_tokens = tokenize_for_retrieval(result.text)
+        text_term_set = set(text_tokens)
+        title_terms = set(tokenize_for_retrieval(result.title))
+
+        coverage = len(query_terms & text_term_set) / len(query_terms)
+        title_coverage = len(query_terms & title_terms) / len(query_terms)
+        proximity = _proximity_score(text_tokens, query_terms)
+
+        penalty = 0.0
+        if len(text_tokens) < 8:
+            penalty += 6.0
+        if _BOILERPLATE_PATTERN.search(result.text[:600].lower()):
+            penalty += 5.0
+        if named_paper_ids and result.paper_id not in named_paper_ids:
+            penalty += 5.0
+
+        adjusted = (
+            result.score
+            + 4.0 * coverage
+            + 1.5 * title_coverage
+            + 2.0 * proximity
+            - penalty
+        )
+        reranked.append(replace(result, score=round(adjusted, 6)))
+
+    reranked.sort(key=lambda result: (-result.score, result.chunk_id))
+    return reranked[:top_k] if top_k is not None else reranked
 
 
 def retrieve(
@@ -297,7 +464,10 @@ def retrieve(
     chunks: Sequence[Chunk | Mapping[str, Any]],
     *,
     top_k: int = DEFAULT_TOP_K,
-    min_score: float = 0.0,
+    min_score: float = DEFAULT_MIN_SCORE,
+    min_query_coverage: float = DEFAULT_MIN_QUERY_COVERAGE,
+    max_per_paper: int | None = DEFAULT_MAX_PER_PAPER,
+    deduplicate: bool = True,
     k1: float = DEFAULT_K1,
     b: float = DEFAULT_B,
 ) -> list[RetrievalResult]:
@@ -309,6 +479,9 @@ def retrieve(
         query,
         top_k=top_k,
         min_score=min_score,
+        min_query_coverage=min_query_coverage,
+        max_per_paper=max_per_paper,
+        deduplicate=deduplicate,
     )
 
 

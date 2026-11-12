@@ -21,7 +21,17 @@ export const AnswerCard: React.FC<AnswerCardProps> = ({
   onSelectCitation,
   selectedEvidenceId,
 }) => {
-  const { status, answer, citations, citation_validation, usage } = response;
+  const {
+    status,
+    answer,
+    citations,
+    citation_validation,
+    usage,
+    provider,
+    fallback_used,
+    retry_count,
+    queue_wait_ms,
+  } = response;
 
   // Build a lookup map from evidence ID (e.g. "E1") to Citation object
   const citationMap = React.useMemo(() => {
@@ -42,9 +52,12 @@ export const AnswerCard: React.FC<AnswerCardProps> = ({
     switch (status) {
       case 'success':
         return (
-          <div className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-full bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 text-xs font-medium">
+          <div
+            className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded-full bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 text-xs font-medium"
+            title="Evidence IDs were checked against retrieved chunks. Claim-level entailment is not independently verified."
+          >
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Grounded & Citations Verified</span>
+            <span>Citations Found — IDs Validated</span>
           </div>
         );
       case 'refused':
@@ -75,6 +88,25 @@ export const AnswerCard: React.FC<AnswerCardProps> = ({
           {citations.length > 0 && (
             <span className="text-xs font-mono text-gold-400 bg-obsidian-850 px-2 py-0.5 rounded border border-gold-500/20">
               {citations.length} cited {citations.length === 1 ? 'passage' : 'passages'}
+            </span>
+          )}
+          {provider && (
+            <span
+              className={`text-xs font-mono px-2 py-0.5 rounded border ${
+                fallback_used
+                  ? 'text-amber-300 bg-amber-950/40 border-amber-500/30'
+                  : 'text-vellum-300 bg-obsidian-900 border-obsidian-700'
+              }`}
+              title={
+                fallback_used
+                  ? 'The primary provider failed and the request was completed by the configured stand-in.'
+                  : 'Provider that generated this answer.'
+              }
+            >
+              {provider}
+              {fallback_used ? ' · fallback' : ''}
+              {retry_count ? ` · ${retry_count} retries` : ''}
+              {queue_wait_ms ? ` · ${Math.round(queue_wait_ms)}ms queue` : ''}
             </span>
           )}
         </div>
@@ -153,13 +185,28 @@ export const AnswerCard: React.FC<AnswerCardProps> = ({
         </div>
       )}
 
+      {/* Citation coverage notice (uncited claim-like sentences) */}
+      {citation_validation &&
+        (citation_validation.uncited_claim_count ?? 0) > 0 && (
+          <div className="p-3 rounded-lg bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex items-start space-x-2">
+            <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-semibold">Citation Coverage Notice: </span>
+              {citation_validation.uncited_claim_count} claim-like sentence
+              {citation_validation.uncited_claim_count === 1 ? '' : 's'} did not
+              include an evidence ID. Evidence IDs are valid, but claim-level
+              support is not independently verified.
+            </div>
+          </div>
+        )}
+
       {/* Citations Shelf / Bibliography */}
       {citations.length > 0 && (
         <div className="pt-3 border-t border-obsidian-800 space-y-2">
           <div className="flex items-center justify-between text-xs text-vellum-400 font-mono uppercase tracking-wider">
             <span className="flex items-center space-x-1.5">
               <Bookmark className="w-3.5 h-3.5 text-gold-400" />
-              <span>Grounded Evidence Shelf</span>
+              <span>Cited Evidence</span>
             </span>
             <span className="text-[10px] text-vellum-500">Click to inspect original chunk</span>
           </div>

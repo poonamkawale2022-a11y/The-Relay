@@ -19,7 +19,7 @@ def main() -> None:
             f"Chunks file not found: {CHUNKS_PATH}"
         )
 
-    # Load the existing 210 paper chunks.
+    # Load the currently indexed paper chunks.
     chunks = load_chunks(CHUNKS_PATH)
 
     # Create the BM25 retriever.

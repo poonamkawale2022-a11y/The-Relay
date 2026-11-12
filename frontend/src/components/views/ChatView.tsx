@@ -8,7 +8,13 @@ import {
   RotateCcw,
   BookOpen,
 } from 'lucide-react';
-import { ChatMessage, Citation, ChunkResult, QueryMode } from '../../types/api';
+import {
+  ChatMessage,
+  Citation,
+  ChunkResult,
+  QueryMode,
+  StreamStatus,
+} from '../../types/api';
 import { AnswerCard } from '../chat/AnswerCard';
 import { RawChunkList } from '../chat/RawChunkList';
 import { QueryConsole } from '../chat/QueryConsole';
@@ -19,6 +25,37 @@ interface ChatViewProps {
   onSendMessage: (question: string, mode: QueryMode, topK: number) => void;
   isLoading: boolean;
   onClearHistory: () => void;
+}
+
+function streamStatusLabel(status?: StreamStatus): string {
+  if (!status) return 'Preparing your request...';
+
+  switch (status.state) {
+    case 'queued':
+      return status.waiting
+        ? `Queued behind ${status.waiting} request${status.waiting === 1 ? '' : 's'}...`
+        : 'Queued — waiting for an available worker...';
+    case 'processing':
+      return status.provider === 'stand-in'
+        ? 'Processing with the configured stand-in provider...'
+        : 'Provider is synthesizing a cited answer...';
+    case 'provider_rate_limited':
+      return `Provider rate limit reached — retrying in ${status.retry_in ?? 1}s...`;
+    case 'provider_retry':
+      return `Temporary provider error — retrying in ${status.retry_in ?? 1}s...`;
+    case 'switching_to_standin':
+      return 'Primary provider is unavailable — switching to the configured stand-in...';
+    case 'queue_full':
+      return 'Server is at capacity — this request was not admitted.';
+    case 'queue_timeout':
+      return 'This request waited too long for a worker. Please retry.';
+    case 'timeout':
+      return 'The provider did not finish in time. Please retry.';
+    case 'unavailable':
+      return 'The provider is currently unavailable.';
+    default:
+      return 'Working on your request...';
+  }
 }
 
 export const ChatView: React.FC<ChatViewProps> = ({
@@ -122,9 +159,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   RESEARCH ASSISTANT WORKBENCH
                 </h2>
                 <p className="text-xs text-vellum-400 leading-relaxed">
-                  Inquire against 210 rigorously parsed chunks across Attention Is All You Need,
-                  Moshi, and Dynamic Chunking. All answers are strictly grounded with verifiable
-                  evidence citations.
+                  Inquire against the live indexed corpus of rigorously parsed, page-bounded
+                  chunks. Answers are prompted to cite retrieved evidence; citation IDs are
+                  validated, while claim-level entailment is not independently verified.
                 </p>
               </div>
 
@@ -135,7 +172,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     <span>Grounded Synthesis</span>
                   </div>
                   <p className="text-[11px] text-vellum-400">
-                    Queries Groq with strict citation rules, cross-checking every claim against retrieved chunks.
+                    Queries Groq with strict citation rules and validates cited evidence IDs against retrieved chunks.
                   </p>
                 </div>
 
@@ -175,20 +212,38 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
                   <div className="flex-1 max-w-3xl space-y-2">
                     {msg.isLoading ? (
-                      <div className="academic-card rounded-xl p-6 space-y-3 border-gold-subtle animate-pulse">
-                        <div className="flex items-center space-x-2 text-xs font-mono text-gold-400">
-                          <span className="w-2 h-2 rounded-full bg-gold-400 animate-ping" />
-                          <span>
-                            {msg.mode === 'ask'
-                              ? 'Retrieving BM25 evidence & synthesizing grounded answer...'
-                              : 'Scanning 210 chunks via BM25 index...'}
-                          </span>
+                      <div className="academic-card rounded-xl p-6 space-y-3 border-gold-subtle">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-gold-400">
+                          <div className="flex items-center space-x-2">
+                            <span className="w-2 h-2 rounded-full bg-gold-400 animate-ping" />
+                            <span>
+                              {msg.mode === 'ask'
+                                ? streamStatusLabel(msg.streamStatus)
+                                : 'Scanning indexed chunks via BM25...'}
+                            </span>
+                          </div>
+                          {msg.mode === 'ask' && msg.streamProvider && (
+                            <span className="px-2 py-0.5 rounded border border-obsidian-700 bg-obsidian-900 text-[10px] text-vellum-300">
+                              {msg.streamProvider}
+                              {msg.streamFallbackUsed ? ' · fallback' : ''}
+                              {msg.streamRetryCount
+                                ? ` · ${msg.streamRetryCount} retries`
+                                : ''}
+                            </span>
+                          )}
                         </div>
-                        <div className="space-y-2 pt-1">
-                          <div className="h-3 bg-obsidian-800 rounded w-5/6" />
-                          <div className="h-3 bg-obsidian-800 rounded w-full" />
-                          <div className="h-3 bg-obsidian-800 rounded w-3/4" />
-                        </div>
+                        {msg.streamAnswer ? (
+                          <p className="text-sm text-vellum-100 leading-relaxed whitespace-pre-wrap pt-1">
+                            {msg.streamAnswer}
+                            <span className="inline-block w-1.5 h-4 ml-0.5 align-text-bottom bg-gold-400 animate-pulse" />
+                          </p>
+                        ) : (
+                          <div className="space-y-2 pt-1 animate-pulse">
+                            <div className="h-3 bg-obsidian-800 rounded w-5/6" />
+                            <div className="h-3 bg-obsidian-800 rounded w-full" />
+                            <div className="h-3 bg-obsidian-800 rounded w-3/4" />
+                          </div>
+                        )}
                       </div>
                     ) : msg.error ? (
                       <div className="p-4 rounded-xl bg-academic-crimson/20 border border-red-500/40 text-red-300 text-xs space-y-2">
@@ -196,14 +251,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           <AlertTriangle className="w-4 h-4 text-red-400" />
                           <span>Backend Error</span>
                         </div>
-                        <p className="text-red-200">{msg.error}</p>
-                        <button
-                          onClick={() => onSendMessage(msg.question, msg.mode, 5)}
-                          className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-red-950/80 border border-red-500/30 text-red-300 hover:bg-red-900 transition-colors"
-                        >
-                          <RotateCcw className="w-3 h-3" />
-                          <span>Retry Query</span>
-                        </button>
+                        <p className="text-red-200">
+                          {/quota|daily.*(limit|budget|exhaust)/i.test(msg.error)
+                            ? 'The daily provider quota is exhausted. Retrying now will not help; wait for the provider quota to reset.'
+                            : msg.error}
+                        </p>
+                        {/quota|daily.*(limit|budget|exhaust)/i.test(msg.error) ? (
+                          <span className="inline-flex items-center px-2.5 py-1 rounded bg-red-950/60 border border-red-500/20 text-red-300/70">
+                            Retry disabled until the quota resets
+                          </span>
+                        ) : (
+                          <button
+                            onClick={() => onSendMessage(msg.question, msg.mode, 5)}
+                            className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-red-950/80 border border-red-500/30 text-red-300 hover:bg-red-900 transition-colors"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Retry Query</span>
+                          </button>
+                        )}
                       </div>
                     ) : msg.askResponse ? (
                       <AnswerCard

@@ -30,7 +30,8 @@ export const Header: React.FC<HeaderProps> = ({
             </span>
           </div>
           <p className="text-xs text-vellum-400 tracking-wide font-sans">
-            Grounded Research Assistant &bull; 3 Peer-Reviewed Papers
+            Grounded Research Assistant &bull;{' '}
+            {health ? `${health.papers_loaded} Indexed Papers` : 'Live Corpus'}
           </p>
         </div>
       </div>
@@ -61,7 +62,12 @@ export const Header: React.FC<HeaderProps> = ({
             <div className="flex items-center space-x-1.5 px-3 py-1 rounded-full bg-emerald-950/40 border border-emerald-500/40 text-emerald-300 text-xs font-medium">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Backend Connected (Port 8000)</span>
+              <span>
+                Backend Connected
+                {health.provider?.primary_provider
+                  ? ` · ${health.provider.primary_provider}`
+                  : ''}
+              </span>
             </div>
           ) : (
             <div

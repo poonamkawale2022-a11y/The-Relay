@@ -1,10 +1,12 @@
 
+import json
 import sys
 from pathlib import Path
 
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+CHUNKS_PATH = PROJECT_ROOT / "data" / "chunks.json"
 sys.path.insert(0, str(PROJECT_ROOT / "backend"))
 
 from app.main import chunks, extract_citations, prepare_evidence
@@ -37,7 +39,10 @@ def evidence_map():
 
 
 def test_chunks_are_loaded():
-    assert len(chunks) == 210
+    payload = json.loads(CHUNKS_PATH.read_text(encoding="utf-8"))
+
+    assert len(chunks) == len(payload["chunks"])
+    assert len({chunk.paper_id for chunk in chunks}) == 3
 
 
 def test_tokenization_removes_stopwords():
@@ -191,6 +196,19 @@ def test_citation_range(evidence_map):
 def test_cross_bracket_citation_range(evidence_map):
     citations, invalid = extract_citations(
         "Evidence supports this [E1]–[E3].",
+        evidence_map,
+    )
+
+    assert [
+        item["evidence_id"] for item in citations
+    ] == ["E1", "E2", "E3"]
+
+    assert invalid == []
+
+
+def test_unicode_citation_brackets(evidence_map):
+    citations, invalid = extract_citations(
+        "Evidence supports this 【E1】 and 【E2‑E3】.",
         evidence_map,
     )
 

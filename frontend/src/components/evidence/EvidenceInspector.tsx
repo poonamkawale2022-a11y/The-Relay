@@ -51,8 +51,9 @@ export const EvidenceInspector: React.FC<EvidenceInspectorProps> = ({
     }
   };
 
-  const arxivUrl = selectedItem?.arxivId
-    ? `https://arxiv.org/abs/${selectedItem.arxivId}`
+  const arxivId = selectedItem?.arxivId ?? '';
+  const arxivUrl = /^\d{4}\.\d{4,5}(v\d+)?$/i.test(arxivId)
+    ? `https://arxiv.org/abs/${arxivId}`
     : null;
 
   return (
@@ -140,7 +141,7 @@ export const EvidenceInspector: React.FC<EvidenceInspectorProps> = ({
                     rel="noopener noreferrer"
                     className="inline-flex items-center space-x-1 text-gold-400 hover:text-gold-300 hover:underline"
                   >
-                    <span>arXiv:{selectedItem.arxivId}</span>
+                    <span>arXiv:{arxivId}</span>
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 )}
@@ -178,7 +179,8 @@ export const EvidenceInspector: React.FC<EvidenceInspectorProps> = ({
               <div className="p-3.5 rounded-lg bg-obsidian-950/80 border border-obsidian-800 text-xs text-vellum-200 leading-relaxed font-sans whitespace-pre-wrap select-text selection:bg-gold-600/40 selection:text-white max-h-[420px] overflow-y-auto shadow-inner">
                 {selectedItem.text || (
                   <div className="text-vellum-500 italic py-4 text-center">
-                    Full text snippet loaded from retrieval corpus.
+                    Citation text was not returned by the backend. Use the chunk
+                    ID or BM25 search view to inspect the source passage.
                   </div>
                 )}
               </div>
@@ -188,8 +190,8 @@ export const EvidenceInspector: React.FC<EvidenceInspectorProps> = ({
             <div className="p-3 rounded bg-obsidian-850/60 border border-gold-500/20 text-[11px] text-vellum-400 flex items-start space-x-2">
               <Info className="w-3.5 h-3.5 text-gold-400 shrink-0 mt-0.5" />
               <span>
-                This passage was retrieved directly from the peer-reviewed PDF via deterministic BM25
-                and supplied to the Groq LLM as grounded context.
+                This passage was retrieved directly from an indexed PDF via deterministic BM25
+                and supplied to the Groq LLM as cited context.
               </span>
             </div>
           </div>

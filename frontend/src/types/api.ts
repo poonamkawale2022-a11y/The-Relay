@@ -1,7 +1,44 @@
+export interface AdmissionSnapshot {
+  active: number;
+  waiting: number;
+  max_concurrent: number;
+  max_queue: number;
+  queue_timeout_seconds: number;
+}
+
+export interface CircuitBreakerSnapshot {
+  state: 'closed' | 'open' | 'half_open' | string;
+  failures: number;
+  failure_threshold: number;
+  cooldown_seconds: number;
+  cooldown_remaining_seconds: number;
+  half_open_in_flight: boolean;
+}
+
+export interface ProviderHealth {
+  primary_provider: 'groq' | 'standin' | string;
+  standin_enabled: boolean;
+  allow_standin_fallback: boolean;
+  standin_mode: string;
+  standin_model: string;
+  circuit_breaker: CircuitBreakerSnapshot;
+  retry_policy: {
+    max_attempts: number;
+    backoff_base_seconds: number;
+    backoff_max_seconds: number;
+    backoff_jitter: number;
+  };
+}
+
 export interface HealthResponse {
   status: 'healthy' | string;
+  app_version?: string;
+  model?: string;
   total_chunks: number;
   papers_loaded: number;
+  approved_papers?: string[];
+  concurrency?: AdmissionSnapshot;
+  provider?: ProviderHealth;
 }
 
 export interface HomeResponse {
@@ -51,6 +88,12 @@ export interface CitationValidation {
   valid_evidence_ids: string[];
   invalid_evidence_ids: string[];
   all_references_valid: boolean;
+  verification_level?: string;
+  claim_count?: number;
+  cited_claim_count?: number;
+  uncited_claim_count?: number;
+  uncited_sentences?: string[];
+  all_claims_cited?: boolean;
 }
 
 export interface TokenUsage {
@@ -67,11 +110,91 @@ export interface AskResponse {
   citation_count: number;
   citation_validation?: CitationValidation;
   usage?: TokenUsage;
+  request_id?: string;
+  provider?: string | null;
+  fallback_used?: boolean;
+  retry_count?: number;
+  queue_wait_ms?: number | null;
+  ttft_ms?: number | null;
+  total_ms?: number | null;
+  error_category?: string | null;
+}
+
+export type StreamState =
+  | 'queued'
+  | 'processing'
+  | 'provider_retry'
+  | 'provider_rate_limited'
+  | 'switching_to_standin'
+  | 'unavailable'
+  | 'timeout'
+  | 'queue_full'
+  | 'queue_timeout'
+  | string;
+
+export interface StreamStatus {
+  state: StreamState;
+  message?: string;
+  provider?: string;
+  queue_wait_ms?: number;
+  retry_in?: number;
+  attempt?: number;
+  reason?: string;
+  active?: number;
+  waiting?: number;
+  max_concurrent?: number;
+  max_queue?: number;
+}
+
+export interface AskStreamHandlers {
+  onStatus?: (status: StreamStatus) => void;
+  onToken?: (text: string) => void;
+  onComplete?: (response: AskResponse) => void;
+}
+
+export interface OpsSummaryResponse {
+  status: string;
+  corpus: {
+    approved_paper_ids: string[];
+    approved_arxiv_ids: string[];
+    total_chunks: number;
+  };
+  concurrency: {
+    requests: AdmissionSnapshot;
+    uploads: AdmissionSnapshot;
+  };
+  provider: ProviderHealth;
+  metrics: {
+    total_requests: number;
+    outcomes: Record<string, number>;
+    providers: Record<string, number>;
+    fallback_count: number;
+    retry_total: number;
+    queue_wait_ms: {
+      average: number | null;
+      p50: number | null;
+      p95: number | null;
+      p99: number | null;
+    };
+    ttft_ms: {
+      average: number | null;
+      p50: number | null;
+      p95: number | null;
+      p99: number | null;
+    };
+    total_ms: {
+      average: number | null;
+      p50: number | null;
+      p95: number | null;
+      p99: number | null;
+    };
+    recent_errors: Array<Record<string, unknown>>;
+  };
 }
 
 export type QueryMode = 'ask' | 'retrieve';
 
-export type NavigationTab = 'chat' | 'graph' | 'library' | 'upload' | 'search' | 'settings';
+export type NavigationTab = 'chat' | 'library' | 'upload' | 'search' | 'settings';
 
 export interface ChatMessage {
   id: string;
@@ -83,15 +206,45 @@ export interface ChatMessage {
   retrieveResponse?: RetrieveResponse;
   error?: string;
   isLoading?: boolean;
+  streamStatus?: StreamStatus;
+  streamAnswer?: string;
+  streamProvider?: string | null;
+  streamFallbackUsed?: boolean;
+  streamRetryCount?: number;
+  streamQueueWaitMs?: number | null;
 }
 
-export interface PaperCorpusItem {
+export interface PaperLibraryItem {
   paper_id: string;
   title: string;
   arxiv_id: string;
   version: number;
   filename: string;
-  authors?: string;
-  year?: string;
-  description: string;
+  page_count: number;
+  non_empty_page_count: number;
+  chunk_count: number;
+  total_characters: number;
+  status: string;
+}
+
+export interface PapersResponse {
+  papers: PaperLibraryItem[];
+  total_papers: number;
+  total_chunks: number;
+}
+
+export interface UploadPaperResponse {
+  status: string;
+  paper_id: string;
+  title: string;
+  filename: string;
+  arxiv_id: string;
+  version: number;
+  page_count: number;
+  non_empty_page_count: number;
+  chunk_count: number;
+  is_duplicate: boolean;
+  message: string;
+  total_chunks?: number;
+  indexed?: boolean;
 }

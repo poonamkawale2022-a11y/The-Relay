@@ -1,23 +1,49 @@
 
+import asyncio
+import json
+import logging
 import os
 import re
 import ssl
+import threading
+import time
+import unicodedata
+import uuid
 from pathlib import Path
+from typing import Any, AsyncIterator
 
 from dotenv import load_dotenv
-from groq import Groq
+from groq import AsyncGroq, Groq
 import httpx
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Query
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.pipeline.retrieval import BM25Retriever, load_chunks
+from app.tools.retrieval_tool import ToolRegistry
 from app.services.document_service import (
+    MAX_FILE_SIZE,
     process_uploaded_pdf,
     get_all_corpus_documents,
     DocumentValidationError,
 )
-from app.services.graph_service import KnowledgeGraphService
+from app.services.provider_resilience import (
+    EvidenceItem,
+    ProviderConfig,
+    ProviderError,
+    ProviderManager,
+    ProviderRequest,
+    ProviderResult,
+    ProviderStreamEvent,
+    classify_exception,
+)
+from app.services.runtime import (
+    AdmissionController,
+    MetricsStore,
+    QueueFullError,
+    QueueTimeoutError,
+)
 
 
 # --------------------------------------------------
@@ -31,6 +57,48 @@ load_dotenv(PROJECT_ROOT / ".env")
 CHUNKS_PATH = PROJECT_ROOT / "data" / "chunks.json"
 
 MODEL_NAME = "openai/gpt-oss-20b"
+
+MAX_UPLOAD_BYTES = MAX_FILE_SIZE
+
+APPROVED_PAPER_IDS = {
+    "attention_is_all_you_need_v7",
+    "moshi_v1",
+    "dynamic_chunking_v2",
+}
+APPROVED_ARXIV_IDS = {
+    "1706.03762",
+    "2410.00037",
+    "2507.07955",
+}
+
+logger = logging.getLogger("relay.requests")
+
+index_lock = threading.RLock()
+
+provider_config = ProviderConfig.from_env()
+
+max_concurrent_requests = int(
+    os.getenv("RELAY_MAX_CONCURRENT_REQUESTS", "4")
+)
+max_queue_size = int(os.getenv("RELAY_MAX_QUEUE_SIZE", "20"))
+queue_timeout_seconds = float(
+    os.getenv("RELAY_QUEUE_TIMEOUT_SECONDS", "5")
+)
+upload_timeout_seconds = float(
+    os.getenv("RELAY_UPLOAD_TIMEOUT_SECONDS", "120")
+)
+
+request_admission = AdmissionController(
+    max_concurrent=max(1, max_concurrent_requests),
+    max_queue=max(0, max_queue_size),
+    queue_timeout_seconds=max(0.1, queue_timeout_seconds),
+)
+upload_admission = AdmissionController(
+    max_concurrent=1,
+    max_queue=2,
+    queue_timeout_seconds=10.0,
+)
+metrics_store = MetricsStore(max_records=500)
 
 
 # --------------------------------------------------
@@ -49,6 +117,8 @@ if not chunks:
 
 retriever = BM25Retriever(chunks)
 
+tool_registry = ToolRegistry()
+
 
 # --------------------------------------------------
 # 3. INITIALIZE FASTAPI
@@ -60,9 +130,6 @@ app = FastAPI(
     version="1.2.0",
 )
 
-graph_service = KnowledgeGraphService()
-
-
 # --------------------------------------------------
 # 4. REQUEST MODEL
 # --------------------------------------------------
@@ -70,11 +137,6 @@ graph_service = KnowledgeGraphService()
 class RetrieveRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=20)
-
-
-class IngestGraphRequest(BaseModel):
-    paper_id: str | None = None
-    reingest_all: bool = False
 
 
 # --------------------------------------------------
@@ -130,6 +192,18 @@ def extract_citations(answer, evidence_map):
     Only IDs present in evidence_map are valid.
     Duplicate IDs are removed while preserving order.
     """
+
+    answer = unicodedata.normalize("NFKC", answer)
+    answer = (
+        answer.replace("\u3010", "[")
+        .replace("\u3011", "]")
+        .replace("\u3014", "[")
+        .replace("\u3015", "]")
+        .replace("\u3016", "[")
+        .replace("\u3017", "]")
+        .replace("\u2010", "-")
+        .replace("\u2011", "-")
+    )
 
     # Expand ranges written as [E1]–[E3].
     cross_bracket_range = re.compile(
@@ -258,9 +332,432 @@ def extract_citations(answer, evidence_map):
             "version": item["version"],
             "page": item["page_number"],
             "filename": item["filename"],
+            "text": item.get("text"),
+            "score": item.get("score"),
         })
 
     return citations, invalid_ids
+
+
+_CITATION_GROUP_PATTERN = re.compile(
+    r"\[[^\]]*\bE\d+\b[^\]]*\]",
+    flags=re.IGNORECASE,
+)
+
+_REFUSAL_PHRASES = (
+    "cannot answer",
+    "can't answer",
+    "does not contain information",
+    "insufficient evidence",
+    "not enough information",
+    "unable to answer",
+)
+
+_SENTENCE_SPLIT_PATTERN = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def _split_answer_sentences(answer: str) -> list[str]:
+    """Split an answer into sentence-like units for citation coverage checks."""
+    return [
+        sentence.strip()
+        for sentence in _SENTENCE_SPLIT_PATTERN.split(answer)
+        if sentence.strip()
+    ]
+
+
+def _is_claim_sentence(sentence: str) -> bool:
+    """Conservatively identify factual claim sentences that should be cited."""
+    without_citations = _CITATION_GROUP_PATTERN.sub("", sentence).strip()
+    lower = without_citations.lower()
+
+    if len(without_citations) < 40 or lower.endswith(("?", ":")):
+        return False
+
+    if any(phrase in lower for phrase in _REFUSAL_PHRASES):
+        return False
+
+    transition_prefixes = (
+        "summary",
+        "overall",
+        "in summary",
+        "in conclusion",
+        "for example",
+        "for instance",
+        "however",
+        "therefore",
+        "additionally",
+        "note that",
+    )
+    if len(without_citations) < 90 and lower.startswith(transition_prefixes):
+        return False
+
+    return True
+
+
+def _assess_claim_citations(answer: str) -> dict[str, object]:
+    """Report uncited claim sentences without claiming entailment verification."""
+    claims = [
+        sentence
+        for sentence in _split_answer_sentences(answer)
+        if _is_claim_sentence(sentence)
+    ]
+    uncited = [
+        sentence
+        for sentence in claims
+        if not _CITATION_GROUP_PATTERN.search(sentence)
+    ]
+
+    return {
+        "claim_count": len(claims),
+        "cited_claim_count": len(claims) - len(uncited),
+        "uncited_claim_count": len(uncited),
+        "uncited_sentences": uncited[:5],
+        "all_claims_cited": not uncited,
+    }
+
+
+def _looks_like_refusal(answer: str, citations: list[dict]) -> bool:
+    """Treat refusal language as refusal only when no evidence is cited."""
+    if citations:
+        return False
+
+    lower = answer.lower()
+    return any(phrase in lower for phrase in _REFUSAL_PHRASES)
+
+
+SYSTEM_PROMPT = (
+    "You are The Relay, a research assistant "
+    "that answers questions using only the "
+    "supplied research evidence.\n\n"
+    "STRICT RULES:\n"
+    "1. Use only the supplied evidence.\n"
+    "2. Do not use outside knowledge.\n"
+    "3. Cite every factual claim using the "
+    "exact evidence ID provided, such as [E1].\n"
+    "4. Place citations immediately after "
+    "the claims they support.\n"
+    "5. Use only evidence IDs that actually "
+    "appear in the supplied context.\n"
+    "6. Never invent evidence IDs, page numbers, "
+    "paper titles or research findings.\n"
+    "7. Do not cite evidence that does not "
+    "support the associated claim.\n"
+    "8. If evidence is insufficient, clearly "
+    "state that you cannot answer the question.\n"
+    "9. Do not create a separate bibliography. "
+    "Use evidence IDs inline.\n"
+    "10. When citing multiple passages, use "
+    "separate IDs such as [E1, E2].\n"
+)
+
+
+def _request_id(request: Request) -> str:
+    return getattr(request.state, "request_id", None) or uuid.uuid4().hex
+
+
+def _approved_results(results):
+    """Filter retrieval results to the three approved papers."""
+    return [
+        result
+        for result in results
+        if result.paper_id in APPROVED_PAPER_IDS
+    ]
+
+
+def _retrieve_evidence(question, top_k, current_retriever):
+    tool_result = tool_registry.invoke(
+        "search_approved_papers",
+        {
+            "query": question,
+            "top_k": top_k,
+            "retriever": current_retriever,
+            "approved_paper_ids": APPROVED_PAPER_IDS,
+        },
+    )
+    return _approved_results(tool_result.results)
+
+
+def _build_provider_request(question, results):
+    context, evidence_map = prepare_evidence(results)
+    evidence_items = [
+        EvidenceItem(
+            evidence_id=evidence_id,
+            text=item["text"],
+            title=item["title"],
+        )
+        for evidence_id, item in evidence_map.items()
+    ]
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"Question:\n{question}\n\n"
+                f"Research evidence:\n{context}\n\n"
+                "Answer using the evidence and cite "
+                "supporting passages with their exact IDs."
+            ),
+        },
+    ]
+    request = ProviderRequest(
+        messages=messages,
+        evidence=evidence_items,
+        model=MODEL_NAME,
+        max_completion_tokens=2048,
+    )
+    return request, evidence_map
+
+
+def _refusal_payload(question, request_id, reason):
+    return {
+        "status": "refused",
+        "question": question,
+        "answer": reason,
+        "citations": [],
+        "citation_count": 0,
+        "request_id": request_id,
+        "provider": None,
+        "fallback_used": False,
+        "retry_count": 0,
+        "queue_wait_ms": 0.0,
+        "ttft_ms": None,
+        "total_ms": 0.0,
+        "error_category": None,
+        "usage": {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+        },
+    }
+
+
+def _finalize_answer(
+    question,
+    answer,
+    evidence_map,
+    provider_result,
+    request_id,
+    queue_wait_ms,
+):
+    citations, invalid_ids = extract_citations(answer, evidence_map)
+
+    if not answer or not answer.strip():
+        return {
+            "status": "incomplete",
+            "question": question,
+            "answer": "The model returned no visible answer.",
+            "citations": [],
+            "citation_count": 0,
+            "citation_validation": {
+                "valid_evidence_ids": [],
+                "invalid_evidence_ids": [],
+                "all_references_valid": True,
+                "verification_level": "evidence_ids_only",
+                "claim_count": 0,
+                "cited_claim_count": 0,
+                "uncited_claim_count": 0,
+                "uncited_sentences": [],
+                "all_claims_cited": True,
+            },
+            "request_id": request_id,
+            "provider": provider_result.provider,
+            "fallback_used": provider_result.fallback_used,
+            "retry_count": provider_result.retry_count,
+            "queue_wait_ms": queue_wait_ms,
+            "ttft_ms": provider_result.ttft_ms,
+            "total_ms": provider_result.total_ms,
+            "error_category": provider_result.error_category,
+            "usage": provider_result.usage
+            or {
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "total_tokens": None,
+            },
+        }
+
+    if _looks_like_refusal(answer, citations):
+        return {
+            "status": "refused",
+            "question": question,
+            "answer": answer,
+            "citations": [],
+            "citation_count": 0,
+            "citation_validation": {
+                "valid_evidence_ids": [],
+                "invalid_evidence_ids": invalid_ids,
+                "all_references_valid": not invalid_ids,
+                "verification_level": "evidence_ids_only",
+                "claim_count": 0,
+                "cited_claim_count": 0,
+                "uncited_claim_count": 0,
+                "uncited_sentences": [],
+                "all_claims_cited": True,
+            },
+            "request_id": request_id,
+            "provider": provider_result.provider,
+            "fallback_used": provider_result.fallback_used,
+            "retry_count": provider_result.retry_count,
+            "queue_wait_ms": queue_wait_ms,
+            "ttft_ms": provider_result.ttft_ms,
+            "total_ms": provider_result.total_ms,
+            "error_category": provider_result.error_category,
+            "usage": provider_result.usage
+            or {
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "total_tokens": None,
+            },
+        }
+
+    status = "success" if citations and not invalid_ids else "incomplete"
+    claim_validation = _assess_claim_citations(answer)
+    return {
+        "status": status,
+        "question": question,
+        "answer": answer,
+        "citations": citations,
+        "citation_count": len(citations),
+        "citation_validation": {
+            "valid_evidence_ids": [
+                citation["evidence_id"] for citation in citations
+            ],
+            "invalid_evidence_ids": invalid_ids,
+            "all_references_valid": not invalid_ids,
+            "verification_level": "evidence_ids_only",
+            **claim_validation,
+        },
+        "request_id": request_id,
+        "provider": provider_result.provider,
+        "fallback_used": provider_result.fallback_used,
+        "retry_count": provider_result.retry_count,
+        "queue_wait_ms": queue_wait_ms,
+        "ttft_ms": provider_result.ttft_ms,
+        "total_ms": provider_result.total_ms,
+        "error_category": provider_result.error_category,
+        "usage": provider_result.usage
+        or {
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+        },
+    }
+
+
+def _record_metrics(
+    *,
+    request_id,
+    endpoint,
+    outcome,
+    provider,
+    queue_wait_ms,
+    ttft_ms,
+    total_ms,
+    retry_count,
+    http_status,
+    error_category,
+    usage,
+    fallback_used,
+):
+    metrics_store.record(
+        request_id=request_id,
+        endpoint=endpoint,
+        outcome=outcome,
+        provider=provider,
+        queue_wait_ms=queue_wait_ms,
+        ttft_ms=ttft_ms,
+        total_ms=total_ms,
+        retry_count=retry_count,
+        http_status=http_status,
+        error_category=error_category,
+        usage=usage,
+        fallback_used=fallback_used,
+    )
+    logger.info(
+        "request_id=%s endpoint=%s outcome=%s provider=%s "
+        "queue_wait_ms=%s ttft_ms=%s total_ms=%s retry_count=%s "
+        "http_status=%s error_category=%s fallback=%s",
+        request_id,
+        endpoint,
+        outcome,
+        provider,
+        queue_wait_ms,
+        ttft_ms,
+        total_ms,
+        retry_count,
+        http_status,
+        error_category,
+        fallback_used,
+    )
+
+
+def _provider_error_status(error: ProviderError) -> int:
+    if error.category in {"rate_limit", "quota_exhausted", "queue_full"}:
+        return 429
+    if error.category == "timeout":
+        return 504
+    if error.category in {
+        "all_providers_unavailable",
+        "circuit_open",
+        "auth",
+        "connection",
+        "server_error",
+        "queue_timeout",
+        "unavailable",
+    }:
+        return 503
+    return 502
+
+
+def _provider_error_payload(error: ProviderError, request_id: str) -> dict:
+    return {
+        "message": str(error),
+        "category": error.category,
+        "request_id": request_id,
+        "retry_after": error.retry_after,
+        "quota_exhausted": error.quota_exhausted,
+        "provider": error.provider,
+        "status_code": error.status_code,
+    }
+
+
+def _provider_error_response(
+    error: ProviderError,
+    request_id: str,
+    *,
+    endpoint: str,
+    queue_wait_ms: float = 0.0,
+) -> JSONResponse:
+    status_code = _provider_error_status(error)
+    _record_metrics(
+        request_id=request_id,
+        endpoint=endpoint,
+        outcome=error.category,
+        provider=error.provider,
+        queue_wait_ms=queue_wait_ms,
+        ttft_ms=None,
+        total_ms=None,
+        retry_count=0,
+        http_status=status_code,
+        error_category=error.category,
+        usage=None,
+        fallback_used=False,
+    )
+    headers = {"X-Request-ID": request_id}
+    if error.retry_after is not None:
+        headers["Retry-After"] = str(max(1, int(error.retry_after)))
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "detail": str(error),
+            "error": _provider_error_payload(error, request_id),
+            "request_id": request_id,
+        },
+        headers=headers,
+    )
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=True)}\n\n"
 
 
 def create_groq_client(api_key: str):
@@ -273,11 +770,59 @@ def create_groq_client(api_key: str):
         ssl_context = ssl.create_default_context()
         http_client = httpx.Client(
             verify=ssl_context,
-            timeout=httpx.Timeout(60.0, connect=10.0),
+            timeout=httpx.Timeout(
+                provider_config.request_timeout_seconds,
+                connect=10.0,
+            ),
         )
-        return Groq(api_key=api_key, http_client=http_client)
+        return Groq(
+            api_key=api_key,
+            http_client=http_client,
+            max_retries=0,
+        )
     except TypeError:
-        return Groq(api_key=api_key)
+        try:
+            return Groq(api_key=api_key, max_retries=0)
+        except TypeError:
+            return Groq(api_key=api_key)
+
+
+def create_async_groq_client(api_key: str):
+    try:
+        ssl_context = ssl.create_default_context()
+        http_client = httpx.AsyncClient(
+            verify=ssl_context,
+            timeout=httpx.Timeout(
+                provider_config.request_timeout_seconds,
+                connect=10.0,
+            ),
+        )
+        return AsyncGroq(
+            api_key=api_key,
+            http_client=http_client,
+            max_retries=0,
+        )
+    except TypeError:
+        try:
+            return AsyncGroq(api_key=api_key, max_retries=0)
+        except TypeError:
+            return AsyncGroq(api_key=api_key)
+
+
+provider_manager = ProviderManager(
+    provider_config,
+    lambda api_key: create_groq_client(api_key),
+    lambda api_key: create_async_groq_client(api_key),
+)
+
+
+@app.middleware("http")
+async def attach_request_id(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
 
 
 # --------------------------------------------------
@@ -301,12 +846,41 @@ def home():
 @app.get("/health")
 def health():
 
+    with index_lock:
+        current_chunks = list(chunks)
+
     return {
         "status": "healthy",
-        "total_chunks": len(chunks),
+        "app_version": app.version,
+        "model": MODEL_NAME,
+        "total_chunks": len(current_chunks),
         "papers_loaded": len(
-            {chunk.paper_id for chunk in chunks}
+            {chunk.paper_id for chunk in current_chunks}
         ),
+        "approved_papers": sorted(APPROVED_PAPER_IDS),
+        "concurrency": request_admission.snapshot(),
+        "provider": provider_manager.health_snapshot(),
+    }
+
+
+@app.get("/ops/summary")
+def ops_summary():
+    with index_lock:
+        total_chunks = len(chunks)
+
+    return {
+        "status": "ok",
+        "corpus": {
+            "approved_paper_ids": sorted(APPROVED_PAPER_IDS),
+            "approved_arxiv_ids": sorted(APPROVED_ARXIV_IDS),
+            "total_chunks": total_chunks,
+        },
+        "concurrency": {
+            "requests": request_admission.snapshot(),
+            "uploads": upload_admission.snapshot(),
+        },
+        "provider": provider_manager.health_snapshot(),
+        "metrics": metrics_store.summary(),
     }
 
 
@@ -326,10 +900,10 @@ def retrieve_evidence(request: RetrieveRequest):
             detail="Question cannot be empty.",
         )
 
-    results = retriever.search(
-        question,
-        top_k=request.top_k,
-    )
+    with index_lock:
+        current_retriever = retriever
+
+    results = _retrieve_evidence(question, request.top_k, current_retriever)
 
     return {
         "question": question,
@@ -351,303 +925,642 @@ def retrieve_evidence(request: RetrieveRequest):
 # --------------------------------------------------
 
 @app.post("/ask")
-def ask_question(request: RetrieveRequest):
-
+async def ask_question(
+    request: RetrieveRequest,
+    http_request: Request,
+    response: Response,
+):
+    request_id = _request_id(http_request)
     question = request.question.strip()
 
     if not question:
-
         raise HTTPException(
             status_code=400,
             detail="Question cannot be empty.",
         )
 
-    # STEP 1: RETRIEVE EVIDENCE
+    started = time.perf_counter()
 
-    results = retriever.search(
-        question,
-        top_k=request.top_k,
-    )
+    with index_lock:
+        current_retriever = retriever
 
-    # STEP 2: REFUSE IF NO EVIDENCE EXISTS
+    results = _retrieve_evidence(question, request.top_k, current_retriever)
 
     if not results:
-
-        return {
-            "status": "refused",
-            "question": question,
-            "answer": (
+        payload = _refusal_payload(
+            question,
+            request_id,
+            (
                 "I cannot answer this question because "
-                "the research papers do not contain "
+                "the approved research papers do not contain "
                 "matching evidence."
             ),
-            "citations": [],
-            "citation_count": 0,
-        }
-
-    # STEP 3: CHECK GROQ API KEY
+        )
+        _record_metrics(
+            request_id=request_id,
+            endpoint="/ask",
+            outcome="refused",
+            provider=None,
+            queue_wait_ms=0.0,
+            ttft_ms=None,
+            total_ms=round((time.perf_counter() - started) * 1000, 2),
+            retry_count=0,
+            http_status=200,
+            error_category=None,
+            usage=None,
+            fallback_used=False,
+        )
+        response.headers["X-Relay-Provider"] = "none"
+        response.headers["X-Relay-Fallback"] = "false"
+        response.headers["X-Relay-Queue-Wait-Ms"] = "0"
+        response.headers["X-Relay-Retry-Count"] = "0"
+        return payload
 
     api_key = os.getenv("GROQ_API_KEY")
 
-    if not api_key:
-
-        raise HTTPException(
+    if provider_manager.primary_provider == "groq" and not api_key:
+        error = ProviderError(
+            "Groq API key is missing.",
+            category="auth",
+            retryable=False,
             status_code=503,
-            detail="Groq API key is missing.",
+            provider="groq",
+        )
+        return _provider_error_response(
+            error, request_id, endpoint="/ask"
         )
 
-    # STEP 4: PREPARE LABELLED EVIDENCE
+    provider_request, evidence_map = _build_provider_request(
+        question, results
+    )
 
-    context, evidence_map = prepare_evidence(results)
-
-    # STEP 5: SEND REQUEST TO GROQ
+    queue_wait_ms = 0.0
+    ticket = None
 
     try:
-
-        client = create_groq_client(api_key)
-
-        response = client.chat.completions.create(
-
-            model=MODEL_NAME,
-
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are The Relay, a research assistant "
-                        "that answers questions using only the "
-                        "supplied research evidence.\n\n"
-
-                        "STRICT RULES:\n"
-                        "1. Use only the supplied evidence.\n"
-                        "2. Do not use outside knowledge.\n"
-                        "3. Cite every factual claim using the "
-                        "exact evidence ID provided, such as [E1].\n"
-                        "4. Place citations immediately after "
-                        "the claims they support.\n"
-                        "5. Use only evidence IDs that actually "
-                        "appear in the supplied context.\n"
-                        "6. Never invent evidence IDs, page numbers, "
-                        "paper titles or research findings.\n"
-                        "7. Do not cite evidence that does not "
-                        "support the associated claim.\n"
-                        "8. If evidence is insufficient, clearly "
-                        "state that you cannot answer the question.\n"
-                        "9. Do not create a separate bibliography. "
-                        "Use evidence IDs inline.\n"
-                        "10. When citing multiple passages, use "
-                        "separate IDs such as [E1, E2].\n"
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        f"Question:\n{question}\n\n"
-                        f"Research evidence:\n{context}\n\n"
-                        "Answer using the evidence and cite "
-                        "supporting passages with their exact IDs."
-                    ),
-                },
-            ],
-
-            max_completion_tokens=2048,
-            stream=False,
+        ticket = await request_admission.acquire(request_id)
+        queue_wait_ms = ticket.queue_wait_ms
+    except QueueFullError as exc:
+        error = ProviderError(
+            str(exc),
+            category="queue_full",
+            retryable=True,
+            status_code=429,
+            retry_after=exc.retry_after,
+            provider=provider_manager.primary_provider,
+        )
+        return _provider_error_response(
+            error, request_id, endpoint="/ask"
+        )
+    except QueueTimeoutError as exc:
+        error = ProviderError(
+            str(exc),
+            category="queue_timeout",
+            retryable=True,
+            status_code=503,
+            retry_after=exc.retry_after,
+            provider=provider_manager.primary_provider,
+        )
+        return _provider_error_response(
+            error, request_id, endpoint="/ask"
         )
 
-        # STEP 6: EXTRACT ANSWER
+    deadline = time.monotonic() + provider_config.request_timeout_seconds
 
-        answer = response.choices[0].message.content
-
-        if not answer or not answer.strip():
-
-            return {
-                "status": "incomplete",
-                "question": question,
-                "answer": "The model returned no visible answer.",
-                "citations": [],
-                "citation_count": 0,
-            }
-
-        answer = answer.strip()
-
-        # STEP 7: DETECT REFUSAL
-
-        refusal_phrases = [
-            "cannot answer",
-            "can't answer",
-            "does not contain information",
-            "insufficient evidence",
-            "not enough information",
-            "unable to answer",
-        ]
-
-        is_refusal = any(
-            phrase in answer.lower()
-            for phrase in refusal_phrases
+    try:
+        provider_result = await asyncio.to_thread(
+            provider_manager.generate,
+            provider_request,
+            api_key,
+            deadline,
         )
-
-        if is_refusal:
-
-            return {
-                "status": "refused",
-                "question": question,
-                "answer": answer,
-                "citations": [],
-                "citation_count": 0,
-            }
-
-        # STEP 8: EXTRACT AND VALIDATE CITATIONS
-
-        citations, invalid_ids = extract_citations(
-            answer,
-            evidence_map,
+    except ProviderError as error:
+        return _provider_error_response(
+            error,
+            request_id,
+            endpoint="/ask",
+            queue_wait_ms=queue_wait_ms,
         )
-
-        # STEP 9: DETERMINE ANSWER COMPLETENESS
-
-        if not citations or invalid_ids:
-
-            status = "incomplete"
-
-        else:
-
-            status = "success"
-
-        # STEP 10: TOKEN USAGE
-
-        usage = response.usage
-
-        # STEP 11: RETURN FINAL RESPONSE
-
-        return {
-            "status": status,
-            "question": question,
-            "answer": answer,
-            "citations": citations,
-            "citation_count": len(citations),
-            "citation_validation": {
-                "valid_evidence_ids": [
-                    citation["evidence_id"]
-                    for citation in citations
-                ],
-                "invalid_evidence_ids": invalid_ids,
-                "all_references_valid": not invalid_ids,
-            },
-            "usage": {
-                "prompt_tokens": (
-                    usage.prompt_tokens if usage else None
-                ),
-                "completion_tokens": (
-                    usage.completion_tokens if usage else None
-                ),
-                "total_tokens": (
-                    usage.total_tokens if usage else None
-                ),
-            },
-        }
-
-    except HTTPException:
-        raise
-
     except Exception as error:
+        provider_error = classify_exception(
+            error, provider=provider_manager.primary_provider
+        )
+        return _provider_error_response(
+            provider_error,
+            request_id,
+            endpoint="/ask",
+            queue_wait_ms=queue_wait_ms,
+        )
+    finally:
+        if ticket is not None:
+            await request_admission.release()
 
-        cause = getattr(error, "__cause__", None)
-        cause_msg = f" (cause: {type(cause).__name__}: {cause})" if cause else ""
+    final_payload = _finalize_answer(
+        question,
+        provider_result.answer,
+        evidence_map,
+        provider_result,
+        request_id,
+        queue_wait_ms,
+    )
 
-        print(
-            f"Groq request failed: "
-            f"{type(error).__name__}: {error}{cause_msg}"
+    _record_metrics(
+        request_id=request_id,
+        endpoint="/ask",
+        outcome=final_payload["status"],
+        provider=provider_result.provider,
+        queue_wait_ms=queue_wait_ms,
+        ttft_ms=provider_result.ttft_ms,
+        total_ms=provider_result.total_ms,
+        retry_count=provider_result.retry_count,
+        http_status=200,
+        error_category=provider_result.error_category,
+        usage=provider_result.usage,
+        fallback_used=provider_result.fallback_used,
+    )
+
+    response.headers["X-Relay-Provider"] = provider_result.provider
+    response.headers["X-Relay-Fallback"] = str(
+        provider_result.fallback_used
+    ).lower()
+    response.headers["X-Relay-Queue-Wait-Ms"] = str(queue_wait_ms)
+    response.headers["X-Relay-Retry-Count"] = str(
+        provider_result.retry_count
+    )
+    return final_payload
+
+
+@app.post("/ask/stream")
+async def ask_question_stream(
+    request: RetrieveRequest,
+    http_request: Request,
+):
+    request_id = _request_id(http_request)
+    question = request.question.strip()
+
+    if not question:
+        raise HTTPException(
+            status_code=400,
+            detail="Question cannot be empty.",
         )
 
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                f"Groq request failed: "
-                f"{type(error).__name__}"
+    with index_lock:
+        current_retriever = retriever
+
+    results = _retrieve_evidence(question, request.top_k, current_retriever)
+
+    if not results:
+        payload = _refusal_payload(
+            question,
+            request_id,
+            (
+                "I cannot answer this question because "
+                "the approved research papers do not contain "
+                "matching evidence."
             ),
         )
+        _record_metrics(
+            request_id=request_id,
+            endpoint="/ask/stream",
+            outcome="refused",
+            provider=None,
+            queue_wait_ms=0.0,
+            ttft_ms=None,
+            total_ms=0.0,
+            retry_count=0,
+            http_status=200,
+            error_category=None,
+            usage=None,
+            fallback_used=False,
+        )
+
+        async def refusal_stream() -> AsyncIterator[str]:
+            yield _sse("complete", payload)
+
+        return StreamingResponse(
+            refusal_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "X-Request-ID": request_id,
+            },
+        )
+
+    api_key = os.getenv("GROQ_API_KEY")
+
+    if provider_manager.primary_provider == "groq" and not api_key:
+        error = ProviderError(
+            "Groq API key is missing.",
+            category="auth",
+            retryable=False,
+            status_code=503,
+            provider="groq",
+        )
+        return _provider_error_response(
+            error, request_id, endpoint="/ask/stream"
+        )
+
+    provider_request, evidence_map = _build_provider_request(
+        question, results
+    )
+
+    async def event_generator() -> AsyncIterator[str]:
+        ticket = None
+        queue_wait_ms = 0.0
+        started = time.perf_counter()
+
+        try:
+            yield _sse(
+                "status",
+                {
+                    "state": "queued",
+                    **request_admission.waiting_snapshot(),
+                },
+            )
+
+            try:
+                ticket = await request_admission.acquire(request_id)
+            except QueueFullError as exc:
+                error = ProviderError(
+                    str(exc),
+                    category="queue_full",
+                    retryable=True,
+                    status_code=429,
+                    retry_after=exc.retry_after,
+                    provider=provider_manager.primary_provider,
+                )
+                _record_metrics(
+                    request_id=request_id,
+                    endpoint="/ask/stream",
+                    outcome=error.category,
+                    provider=error.provider,
+                    queue_wait_ms=None,
+                    ttft_ms=None,
+                    total_ms=round(
+                        (time.perf_counter() - started) * 1000, 2
+                    ),
+                    retry_count=0,
+                    http_status=429,
+                    error_category=error.category,
+                    usage=None,
+                    fallback_used=False,
+                )
+                yield _sse(
+                    "error", _provider_error_payload(error, request_id)
+                )
+                return
+            except QueueTimeoutError as exc:
+                error = ProviderError(
+                    str(exc),
+                    category="queue_timeout",
+                    retryable=True,
+                    status_code=503,
+                    retry_after=exc.retry_after,
+                    provider=provider_manager.primary_provider,
+                )
+                _record_metrics(
+                    request_id=request_id,
+                    endpoint="/ask/stream",
+                    outcome=error.category,
+                    provider=error.provider,
+                    queue_wait_ms=None,
+                    ttft_ms=None,
+                    total_ms=round(
+                        (time.perf_counter() - started) * 1000, 2
+                    ),
+                    retry_count=0,
+                    http_status=503,
+                    error_category=error.category,
+                    usage=None,
+                    fallback_used=False,
+                )
+                yield _sse(
+                    "error", _provider_error_payload(error, request_id)
+                )
+                return
+
+            queue_wait_ms = ticket.queue_wait_ms
+            yield _sse(
+                "status",
+                {
+                    "state": "processing",
+                    "queue_wait_ms": queue_wait_ms,
+                    "provider": provider_manager.primary_provider,
+                },
+            )
+
+            deadline = (
+                time.monotonic() + provider_config.request_timeout_seconds
+            )
+            answer_parts: list[str] = []
+
+            async with asyncio.timeout(
+                provider_config.request_timeout_seconds + 5.0
+            ):
+                async for event in provider_manager.stream(
+                    provider_request, api_key, deadline
+                ):
+                    if event.event == "status":
+                        yield _sse("status", event.data)
+                    elif event.event == "token":
+                        answer_parts.append(event.data.get("text", ""))
+                        yield _sse("token", event.data)
+                    elif event.event == "complete":
+                        data = event.data
+                        answer = data.get("answer") or "".join(answer_parts)
+                        provider_result = ProviderResult(
+                            answer=answer,
+                            provider=data.get("provider") or "unknown",
+                            model=data.get("model") or MODEL_NAME,
+                            retry_count=int(data.get("retry_count") or 0),
+                            fallback_used=bool(data.get("fallback_used")),
+                            http_status=data.get("http_status"),
+                            error_category=data.get("error_category"),
+                            ttft_ms=data.get("ttft_ms"),
+                            total_ms=float(data.get("total_ms") or 0.0),
+                            usage=data.get("usage"),
+                        )
+                        final_payload = _finalize_answer(
+                            question,
+                            answer,
+                            evidence_map,
+                            provider_result,
+                            request_id,
+                            queue_wait_ms,
+                        )
+                        _record_metrics(
+                            request_id=request_id,
+                            endpoint="/ask/stream",
+                            outcome=final_payload["status"],
+                            provider=provider_result.provider,
+                            queue_wait_ms=queue_wait_ms,
+                            ttft_ms=provider_result.ttft_ms,
+                            total_ms=provider_result.total_ms,
+                            retry_count=provider_result.retry_count,
+                            http_status=200,
+                            error_category=provider_result.error_category,
+                            usage=provider_result.usage,
+                            fallback_used=provider_result.fallback_used,
+                        )
+                        yield _sse("complete", final_payload)
+                        return
+                    elif event.event == "error":
+                        error = ProviderError(
+                            str(event.data.get("message") or "Provider failed."),
+                            category=str(
+                                event.data.get("category") or "unknown"
+                            ),
+                            retryable=bool(event.data.get("retryable")),
+                            status_code=event.data.get("status_code"),
+                            retry_after=event.data.get("retry_after"),
+                            quota_exhausted=bool(
+                                event.data.get("quota_exhausted")
+                            ),
+                            provider=event.data.get("provider"),
+                        )
+                        _record_metrics(
+                            request_id=request_id,
+                            endpoint="/ask/stream",
+                            outcome=error.category,
+                            provider=error.provider,
+                            queue_wait_ms=queue_wait_ms,
+                            ttft_ms=None,
+                            total_ms=round(
+                                (time.perf_counter() - started) * 1000,
+                                2,
+                            ),
+                            retry_count=0,
+                            http_status=_provider_error_status(error),
+                            error_category=error.category,
+                            usage=None,
+                            fallback_used=False,
+                        )
+                        error_payload = _provider_error_payload(
+                            error, request_id
+                        )
+                        error_payload["retry_count"] = int(
+                            event.data.get("retry_count") or 0
+                        )
+                        yield _sse("error", error_payload)
+                        return
+        except asyncio.TimeoutError:
+            error = ProviderError(
+                "Request timed out while waiting for the provider.",
+                category="timeout",
+                retryable=False,
+                status_code=504,
+                provider=provider_manager.primary_provider,
+            )
+            _record_metrics(
+                request_id=request_id,
+                endpoint="/ask/stream",
+                outcome=error.category,
+                provider=error.provider,
+                queue_wait_ms=queue_wait_ms,
+                ttft_ms=None,
+                total_ms=round((time.perf_counter() - started) * 1000, 2),
+                retry_count=0,
+                http_status=504,
+                error_category=error.category,
+                usage=None,
+                fallback_used=False,
+            )
+            yield _sse("error", _provider_error_payload(error, request_id))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            error = classify_exception(
+                exc, provider=provider_manager.primary_provider
+            )
+            _record_metrics(
+                request_id=request_id,
+                endpoint="/ask/stream",
+                outcome=error.category,
+                provider=error.provider,
+                queue_wait_ms=queue_wait_ms,
+                ttft_ms=None,
+                total_ms=round((time.perf_counter() - started) * 1000, 2),
+                retry_count=0,
+                http_status=_provider_error_status(error),
+                error_category=error.category,
+                usage=None,
+                fallback_used=False,
+            )
+            yield _sse("error", _provider_error_payload(error, request_id))
+        finally:
+            if ticket is not None:
+                await request_admission.release()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "X-Request-ID": request_id,
+        },
+    )
 
 
 # --------------------------------------------------
 # 11. PDF UPLOAD ENDPOINT
 # --------------------------------------------------
 
+def _format_size_limit(limit: int) -> str:
+    if limit >= 1024 * 1024:
+        return f"{limit / (1024 * 1024):.1f} MB"
+    if limit >= 1024:
+        return f"{limit / 1024:.1f} KB"
+    return f"{limit} bytes"
+
+
+async def _read_upload_with_limit(file: UploadFile, limit: int) -> bytes:
+    """Read an upload without buffering more than the configured limit."""
+    contents = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        contents.extend(chunk)
+        if len(contents) > limit:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    "Uploaded file exceeds the maximum allowed size of "
+                    f"{_format_size_limit(limit)}."
+                ),
+            )
+    return bytes(contents)
+
+
 @app.post("/upload")
-async def upload_pdf(file: UploadFile = File(...)):
+async def upload_pdf(
+    http_request: Request,
+    file: UploadFile = File(...),
+):
     """Upload and process a research paper PDF."""
     global chunks, retriever
 
-    filename = file.filename or "uploaded_paper.pdf"
+    request_id = _request_id(http_request)
+    raw_filename = file.filename or "uploaded_paper.pdf"
+    filename = (
+        Path(raw_filename.replace("\\", "/")).name or "uploaded_paper.pdf"
+    )
+
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(
             status_code=400,
             detail="Invalid file type. Only PDF documents are supported.",
         )
 
+    ticket = None
     try:
-        file_bytes = await file.read()
-    except Exception as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Failed to read uploaded file: {exc}",
-        )
+        try:
+            ticket = await upload_admission.acquire(request_id)
+        except QueueFullError as exc:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "detail": str(exc),
+                    "code": "queue_full",
+                    "request_id": request_id,
+                },
+                headers={"Retry-After": str(exc.retry_after)},
+            )
+        except QueueTimeoutError as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": str(exc),
+                    "code": "queue_timeout",
+                    "request_id": request_id,
+                },
+                headers={"Retry-After": str(exc.retry_after)},
+            )
 
-    try:
-        result = process_uploaded_pdf(
-            file_bytes=file_bytes,
-            original_filename=filename,
-            project_root=PROJECT_ROOT,
-        )
-    except DocumentValidationError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=str(exc),
-        )
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Error processing document: {exc}",
-        )
+        try:
+            file_bytes = await _read_upload_with_limit(
+                file, MAX_UPLOAD_BYTES
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Failed to read uploaded file: {exc}",
+            )
 
-    # If it is a new paper, update in-memory BM25 index and chunks immediately
-    graph_status = "skipped_offline"
-    if not result.is_duplicate:
-        chunks.extend(result.chunks)
-        retriever = BM25Retriever(chunks)
+        if not file_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded file is empty (0 bytes).",
+            )
 
-        # Attempt graph ingestion if Neo4j is connected
-        conn = graph_service.check_connection()
-        if conn.get("connected"):
-            try:
-                from app.services.document_service import load_json_data
-                data_dir = PROJECT_ROOT / "data"
-                extracted_db = load_json_data(data_dir / "extracted_pages.json")
-                for p in extracted_db.get("papers", []):
-                    if p.get("paper_id") == result.paper_id:
-                        graph_service.ingest_paper(p, [c.to_dict() for c in result.chunks])
-                        graph_status = "synced"
-                        break
-            except Exception as g_exc:
-                graph_status = f"failed: {g_exc}"
+        try:
+            result = await asyncio.wait_for(
+                asyncio.to_thread(
+                    process_uploaded_pdf,
+                    file_bytes=file_bytes,
+                    original_filename=filename,
+                    project_root=PROJECT_ROOT,
+                    allowed_paper_ids=APPROVED_PAPER_IDS,
+                    allowed_arxiv_ids=APPROVED_ARXIV_IDS,
+                ),
+                timeout=120,
+            )
+        except DocumentValidationError as exc:
+            message = str(exc)
+            status_code = (
+                413
+                if "exceeds the" in message.lower()
+                and "limit" in message.lower()
+                else 400
+            )
+            raise HTTPException(
+                status_code=status_code,
+                detail=message,
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=504,
+                detail="Upload processing timed out.",
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Error processing document: {exc}",
+            )
+
+        if not result.is_duplicate:
+            with index_lock:
+                chunks.extend(result.chunks)
+                retriever = BM25Retriever(chunks)
+                total_chunks = len(chunks)
         else:
-            graph_status = "neo4j_offline"
-    else:
-        graph_status = "already_indexed"
+            with index_lock:
+                total_chunks = len(chunks)
 
-    return {
-        "status": result.status,
-        "paper_id": result.paper_id,
-        "title": result.title,
-        "filename": result.filename,
-        "arxiv_id": result.arxiv_id,
-        "version": result.version,
-        "page_count": result.page_count,
-        "non_empty_page_count": result.non_empty_page_count,
-        "chunk_count": result.chunk_count,
-        "is_duplicate": result.is_duplicate,
-        "message": result.message,
-        "graph_ingestion_status": graph_status,
-    }
+        return {
+            "status": result.status,
+            "paper_id": result.paper_id,
+            "title": result.title,
+            "filename": result.filename,
+            "arxiv_id": result.arxiv_id,
+            "version": result.version,
+            "page_count": result.page_count,
+            "non_empty_page_count": result.non_empty_page_count,
+            "chunk_count": result.chunk_count,
+            "is_duplicate": result.is_duplicate,
+            "message": result.message,
+            "total_chunks": total_chunks,
+            "indexed": not result.is_duplicate,
+            "request_id": request_id,
+        }
+    finally:
+        if ticket is not None:
+            await upload_admission.release()
 
 
 # --------------------------------------------------
@@ -658,118 +1571,10 @@ async def upload_pdf(file: UploadFile = File(...)):
 def list_papers():
     """Return all indexed papers in the research corpus with real document statistics."""
     corpus_papers = get_all_corpus_documents(PROJECT_ROOT)
+    with index_lock:
+        total_chunks = len(chunks)
     return {
         "papers": corpus_papers,
         "total_papers": len(corpus_papers),
-        "total_chunks": len(chunks),
+        "total_chunks": total_chunks,
     }
-
-
-# --------------------------------------------------
-# 13. KNOWLEDGE GRAPH ENDPOINTS
-# --------------------------------------------------
-
-@app.get("/graph/health")
-def graph_health():
-    """Check Neo4j database connection health."""
-    return graph_service.check_connection()
-
-
-@app.get("/graph/stats")
-def graph_stats():
-    """Return node and relationship statistics from Neo4j."""
-    conn = graph_service.check_connection()
-    if not conn.get("connected"):
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "message": "Neo4j graph database is not connected.",
-                "connection": conn,
-            },
-        )
-    try:
-        return graph_service.get_stats()
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Neo4j query error: {exc}",
-        )
-
-
-@app.get("/graph/data")
-def graph_data(
-    paper_id: str | None = Query(default=None),
-    node_type: str | None = Query(default=None),
-    limit: int = Query(default=150, ge=1, le=500),
-    skip: int = Query(default=0, ge=0),
-):
-    """Retrieve nodes and edges for research graph visualization."""
-    conn = graph_service.check_connection()
-    if not conn.get("connected"):
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "message": "Neo4j graph database is not connected.",
-                "connection": conn,
-            },
-        )
-    try:
-        return graph_service.get_graph_data(
-            paper_id=paper_id,
-            node_type=node_type,
-            limit=limit,
-            skip=skip,
-        )
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Neo4j query error: {exc}",
-        )
-
-
-@app.get("/graph/node/{node_id}")
-def graph_node_details(node_id: str):
-    """Retrieve details for a specific graph node and its neighbors."""
-    conn = graph_service.check_connection()
-    if not conn.get("connected"):
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "message": "Neo4j graph database is not connected.",
-                "connection": conn,
-            },
-        )
-    try:
-        details = graph_service.get_node_details(node_id)
-        if details is None:
-            raise HTTPException(status_code=404, detail=f"Node '{node_id}' not found.")
-        return details
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Neo4j query error: {exc}",
-        )
-
-
-@app.post("/graph/ingest")
-def trigger_graph_ingest(request: IngestGraphRequest | None = None):
-    """Trigger ingestion of corpus papers into Neo4j graph database."""
-    conn = graph_service.check_connection()
-    if not conn.get("connected"):
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "message": "Cannot ingest into Neo4j: database is not connected.",
-                "connection": conn,
-            },
-        )
-    try:
-        result = graph_service.ingest_corpus(PROJECT_ROOT)
-        return result
-    except Exception as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Graph ingestion failed: {exc}",
-        )

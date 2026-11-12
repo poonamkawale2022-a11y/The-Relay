@@ -210,8 +210,14 @@ def process_uploaded_pdf(
     original_filename: str,
     project_root: Path,
     chunk_config: ChunkingConfig | None = None,
+    allowed_paper_ids: set[str] | None = None,
+    allowed_arxiv_ids: set[str] | None = None,
 ) -> ProcessingResult:
     """Validate, persist, extract, and chunk an uploaded PDF file."""
+    original_filename = Path(original_filename.replace("\\", "/")).name
+    if not original_filename:
+        original_filename = "uploaded_paper.pdf"
+
     papers_dir = project_root / "papers"
     data_dir = project_root / "data"
     extracted_pages_path = data_dir / "extracted_pages.json"
@@ -232,6 +238,24 @@ def process_uploaded_pdf(
     paper_id = sanitize_identifier(stem)
     if not paper_id:
         paper_id = f"doc_{arxiv_id.replace('.', '_')}"
+
+    allowed_ids = {
+        value.lower()
+        for value in (allowed_paper_ids or set()) | (allowed_arxiv_ids or set())
+        if value
+    }
+    if allowed_ids:
+        candidates = {
+            paper_id.lower(),
+            arxiv_id.lower(),
+            f"{arxiv_id}v{version}".lower(),
+        }
+        if not candidates & allowed_ids:
+            raise DocumentValidationError(
+                "This paper is not part of the approved three-paper evidence "
+                "corpus. Only attention_is_all_you_need_v7, moshi_v1, and "
+                "dynamic_chunking_v2 may be used as answer evidence."
+            )
 
     # 3. Check for duplicates in extracted_pages.json
     extracted_db = load_json_data(extracted_pages_path)

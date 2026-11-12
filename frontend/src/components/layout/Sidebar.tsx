@@ -1,7 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   MessageSquare,
-  Network,
   Library,
   Upload,
   Search,
@@ -9,21 +8,22 @@ import {
   Database,
   Cpu,
   Layers,
+  Loader2,
 } from 'lucide-react';
-import { HealthResponse, NavigationTab } from '../../types/api';
+import { apiService } from '../../services/api';
+import { HealthResponse, NavigationTab, PaperLibraryItem } from '../../types/api';
 
 interface SidebarProps {
   activeTab: NavigationTab;
   onTabChange: (tab: NavigationTab) => void;
   health: HealthResponse | null;
+  refreshKey?: number;
 }
 
 interface NavItem {
   id: NavigationTab;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
-  isSupported: boolean;
-  badge?: string;
 }
 
 const navItems: NavItem[] = [
@@ -31,43 +31,66 @@ const navItems: NavItem[] = [
     id: 'chat',
     label: 'Chat & Synthesis',
     icon: MessageSquare,
-    isSupported: true,
   },
   {
     id: 'search',
     label: 'BM25 Search',
     icon: Search,
-    isSupported: true,
   },
   {
     id: 'library',
     label: 'Corpus Library',
     icon: Library,
-    isSupported: true,
-  },
-  {
-    id: 'graph',
-    label: 'Knowledge Graph',
-    icon: Network,
-    isSupported: false,
-    badge: 'Pending',
   },
   {
     id: 'upload',
     label: 'Upload Papers',
     icon: Upload,
-    isSupported: false,
-    badge: 'Pending',
   },
   {
     id: 'settings',
     label: 'Settings',
     icon: Settings,
-    isSupported: true,
   },
 ];
 
-export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, health }) => {
+export const Sidebar: React.FC<SidebarProps> = ({
+  activeTab,
+  onTabChange,
+  health,
+  refreshKey = 0,
+}) => {
+  const [papers, setPapers] = useState<PaperLibraryItem[]>([]);
+  const [papersLoading, setPapersLoading] = useState(true);
+  const [papersError, setPapersError] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setPapersLoading(true);
+    setPapersError(false);
+
+    apiService
+      .getPapers()
+      .then((response) => {
+        if (!cancelled) setPapers(response.papers);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPapers([]);
+          setPapersError(true);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPapersLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshKey]);
+
+  const paperCount = papers.length > 0 ? papers.length : health?.papers_loaded ?? 0;
+
   return (
     <aside className="w-64 border-r border-obsidian-750 bg-obsidian-900/95 flex flex-col justify-between shrink-0 select-none">
       {/* Navigation Links */}
@@ -98,12 +121,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, health
                     />
                     <span>{item.label}</span>
                   </div>
-
-                  {item.badge && (
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-obsidian-950 text-vellum-500 border border-obsidian-750">
-                      {item.badge}
-                    </span>
-                  )}
                 </button>
               );
             })}
@@ -117,22 +134,42 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, health
               Active Corpus
             </span>
             <span className="text-[10px] font-mono text-gold-400">
-              {health?.papers_loaded ?? 3} papers
+              {papersLoading ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                `${paperCount} papers`
+              )}
             </span>
           </div>
-          <div className="space-y-1.5 px-1">
-            <div className="p-2 rounded bg-obsidian-850/50 border border-obsidian-800 text-xs">
-              <div className="font-medium text-vellum-200 truncate">Attention Is All You Need</div>
-              <div className="text-[10px] text-vellum-500 font-mono">arXiv:1706.03762 &bull; v7</div>
-            </div>
-            <div className="p-2 rounded bg-obsidian-850/50 border border-obsidian-800 text-xs">
-              <div className="font-medium text-vellum-200 truncate">Moshi: Real-Time Dialogue</div>
-              <div className="text-[10px] text-vellum-500 font-mono">arXiv:2410.00037 &bull; v1</div>
-            </div>
-            <div className="p-2 rounded bg-obsidian-850/50 border border-obsidian-800 text-xs">
-              <div className="font-medium text-vellum-200 truncate">Dynamic Chunking</div>
-              <div className="text-[10px] text-vellum-500 font-mono">arXiv:2507.07955 &bull; v2</div>
-            </div>
+          <div className="space-y-1.5 px-1 max-h-56 overflow-y-auto pr-1">
+            {papersLoading ? (
+              <div className="p-2 rounded bg-obsidian-850/50 border border-obsidian-800 text-xs text-vellum-500">
+                Loading corpus...
+              </div>
+            ) : papersError ? (
+              <div className="p-2 rounded bg-obsidian-850/50 border border-obsidian-800 text-xs text-vellum-500">
+                Corpus list unavailable
+              </div>
+            ) : papers.length === 0 ? (
+              <div className="p-2 rounded bg-obsidian-850/50 border border-obsidian-800 text-xs text-vellum-500">
+                No indexed papers
+              </div>
+            ) : (
+              papers.map((paper) => (
+                <div
+                  key={paper.paper_id}
+                  className="p-2 rounded bg-obsidian-850/50 border border-obsidian-800 text-xs"
+                >
+                  <div className="font-medium text-vellum-200 truncate" title={paper.title}>
+                    {paper.title}
+                  </div>
+                  <div className="text-[10px] text-vellum-500 font-mono truncate">
+                    {paper.arxiv_id ? `arXiv:${paper.arxiv_id}` : paper.filename}
+                    {paper.version ? ` • v${paper.version}` : ''}
+                  </div>
+                </div>
+              ))
+            )}
           </div>
         </div>
       </div>
@@ -144,15 +181,28 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, onTabChange, health
             <Database className="w-3.5 h-3.5 text-gold-500" />
             <span>BM25 Index</span>
           </span>
-          <span className="font-mono text-gold-300">{health?.total_chunks ?? 210} Chunks</span>
+          <span className="font-mono text-gold-300">
+            {health ? `${health.total_chunks} Chunks` : '—'}
+          </span>
         </div>
         <div className="flex items-center justify-between text-vellum-400">
           <span className="flex items-center space-x-1.5">
             <Cpu className="w-3.5 h-3.5 text-gold-500" />
             <span>LLM Backbone</span>
           </span>
-          <span className="font-mono text-vellum-300 text-[11px] truncate max-w-[100px]" title="openai/gpt-oss-20b">
-            gpt-oss-20b
+          <span
+            className="font-mono text-vellum-300 text-[11px] truncate max-w-[100px]"
+            title={
+              health?.provider?.primary_provider === 'stand-in'
+                ? health.provider.standin_model
+                : health?.model ?? 'openai/gpt-oss-20b'
+            }
+          >
+            {health?.provider?.primary_provider === 'stand-in'
+              ? 'stand-in'
+              : health?.model
+                ? health.model.split('/').pop()
+                : 'gpt-oss-20b'}
           </span>
         </div>
         <div className="flex items-center justify-between text-vellum-400">

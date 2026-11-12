@@ -61,7 +61,7 @@ export const SearchView: React.FC = () => {
             <span>BM25 RETRIEVAL WORKBENCH</span>
           </h2>
           <p className="text-xs text-vellum-400 mt-1">
-            Directly probe the deterministic BM25 index with paper-title boosting across all 210 chunks.
+            Directly probe the deterministic BM25 index with paper-title boosting across all indexed chunks.
           </p>
         </div>
 
@@ -155,7 +155,7 @@ export const SearchView: React.FC = () => {
 
             {results.length === 0 ? (
               <div className="py-12 text-center text-vellum-500 text-xs italic">
-                No matching chunks found in the 3 papers for this query.
+                No matching chunks found in the indexed corpus for this query.
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-3">
