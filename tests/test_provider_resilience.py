@@ -124,6 +124,145 @@ def test_classify_server_timeout_and_auth_errors():
     assert auth.retryable is False
 
 
+def test_classify_groq_tpm_rate_limit_with_upgrade_billing_text():
+    error = classify_exception(
+        FakeHTTPError(
+            429,
+            {
+                "error": {
+                    "message": (
+                        "Rate limit reached for model `openai/gpt-oss-20b` "
+                        "on tokens per minute (TPM): Limit 8000, Used 3335, "
+                        "Requested 8543. Please try again in 19.41s. "
+                        "Need more tokens? Upgrade to Dev Tier today at "
+                        "console.groq.com/settings/billing"
+                    ),
+                    "type": "tokens",
+                    "code": "rate_limit_exceeded",
+                }
+            },
+        )
+    )
+
+    assert error.category == "rate_limit"
+    assert error.retryable is True
+    assert error.quota_exhausted is False
+    assert error.limit_scope == "tpm"
+    assert error.retry_after == 19.41
+    assert error.provider_code == "rate_limit_exceeded"
+
+
+def test_classify_groq_daily_token_and_request_quotas():
+    tokens = classify_exception(
+        FakeHTTPError(
+            429,
+            {
+                "error": {
+                    "message": (
+                        "Rate limit reached on tokens per day (TPD): "
+                        "Limit 200000, Used 200000, Requested 6000."
+                    ),
+                    "type": "tokens",
+                    "code": "rate_limit_exceeded",
+                }
+            },
+        )
+    )
+    requests = classify_exception(
+        FakeHTTPError(
+            429,
+            {
+                "error": {
+                    "message": (
+                        "Rate limit reached on requests per day (RPD): "
+                        "Limit 1000, Used 1000."
+                    ),
+                    "type": "requests",
+                    "code": "rate_limit_exceeded",
+                }
+            },
+        )
+    )
+
+    assert tokens.category == "quota_exhausted"
+    assert tokens.retryable is False
+    assert tokens.limit_scope == "tpd"
+    assert requests.category == "quota_exhausted"
+    assert requests.retryable is False
+    assert requests.limit_scope == "rpd"
+
+
+def test_classify_groq_request_too_large_is_not_a_quota():
+    error = classify_exception(
+        FakeHTTPError(
+            413,
+            {
+                "error": {
+                    "message": (
+                        "Request too large for model on tokens per minute "
+                        "(TPM): Limit 8000, Requested 8543, please reduce "
+                        "your message size and try again. Need more tokens? "
+                        "Upgrade to Dev Tier today at "
+                        "console.groq.com/settings/billing"
+                    ),
+                    "type": "tokens",
+                    "code": "rate_limit_exceeded",
+                }
+            },
+        )
+    )
+
+    assert error.category == "request_too_large"
+    assert error.retryable is False
+    assert error.quota_exhausted is False
+    assert error.limit_scope == "tpm"
+
+
+def test_rate_limit_errors_do_not_open_circuit_breaker():
+    completions = FakeCompletions(
+        failures=1,
+        status_code=429,
+        body=(
+            "Rate limit reached on tokens per minute (TPM): "
+            "Limit 8000, Used 3335, Requested 6000."
+        ),
+    )
+    manager = make_manager(
+        ProviderConfig(
+            max_attempts=1,
+            circuit_failure_threshold=1,
+            backoff_base_seconds=0,
+        ),
+        completions,
+    )
+
+    with pytest.raises(ProviderError) as excinfo:
+        manager.generate(make_request(), "test-key")
+
+    assert excinfo.value.category == "rate_limit"
+    assert manager.breaker.snapshot()["state"] == "closed"
+    assert manager.breaker.snapshot()["failures"] == 0
+
+
+def test_provider_error_reports_actual_retry_count():
+    completions = FakeCompletions(failures=3, status_code=503)
+    manager = make_manager(
+        ProviderConfig(
+            max_attempts=2,
+            backoff_base_seconds=0,
+            backoff_jitter=0,
+        ),
+        completions,
+    )
+
+    with pytest.raises(ProviderError) as excinfo:
+        manager.generate(make_request(), "test-key")
+
+    assert excinfo.value.category == "server_error"
+    assert excinfo.value.retry_count == 1
+    assert completions.calls == 2
+
+
 def test_circuit_breaker_opens_and_allows_one_half_open_probe():
     breaker = CircuitBreaker(failure_threshold=2, cooldown_seconds=0.01)
     assert breaker.allow_request() == (True, "closed")
@@ -451,3 +590,157 @@ def test_primary_and_standin_unavailable_returns_single_error():
 
     assert excinfo.value.category == "all_providers_unavailable"
     assert excinfo.value.status_code == 503
+
+
+def test_retry_after_parses_http_date():
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    future = datetime.now(timezone.utc) + timedelta(seconds=120)
+    parsed = parse_retry_after(format_datetime(future, usegmt=True))
+
+    assert parsed is not None
+    assert 110 <= parsed <= 121
+
+
+def test_classify_groq_rpm_rate_limit_with_upgrade_billing_text():
+    error = classify_exception(
+        FakeHTTPError(
+            429,
+            {
+                "error": {
+                    "message": (
+                        "Rate limit reached for model `openai/gpt-oss-20b` "
+                        "on requests per minute (RPM): Limit 30, Used 30. "
+                        "Please try again in 2.5s. Need more requests? "
+                        "Upgrade to Dev Tier today at "
+                        "console.groq.com/settings/billing"
+                    ),
+                    "type": "requests",
+                    "code": "rate_limit_exceeded",
+                }
+            },
+        )
+    )
+
+    assert error.category == "rate_limit"
+    assert error.retryable is True
+    assert error.quota_exhausted is False
+    assert error.limit_scope == "rpm"
+    assert error.retry_after == 2.5
+    assert error.provider_code == "rate_limit_exceeded"
+
+
+def test_classify_rate_limit_uses_header_retry_after_when_present():
+    error = classify_exception(
+        FakeHTTPError(
+            429,
+            "Rate limit reached on tokens per minute (TPM): Limit 8000.",
+            headers={"retry-after": "12"},
+        )
+    )
+
+    assert error.category == "rate_limit"
+    assert error.limit_scope == "tpm"
+    assert error.retry_after == 12.0
+
+
+def test_classify_groq_request_too_large_from_429_is_separate():
+    error = classify_exception(
+        FakeHTTPError(
+            429,
+            {
+                "error": {
+                    "message": (
+                        "Request too large for model on tokens per minute "
+                        "(TPM): Limit 8000, Requested 8543, please reduce "
+                        "your message size and try again."
+                    ),
+                    "type": "tokens",
+                    "code": "rate_limit_exceeded",
+                }
+            },
+        )
+    )
+
+    assert error.category == "request_too_large"
+    assert error.retryable is False
+    assert error.quota_exhausted is False
+    assert error.limit_scope == "tpm"
+    assert error.status_code == 429
+
+
+def test_transient_tpm_rate_limit_is_retried_and_recovers():
+    completions = FakeCompletions(
+        failures=1,
+        status_code=429,
+        body=(
+            "Rate limit reached on tokens per minute (TPM): Limit 8000. "
+            "Please try again in 0.01s."
+        ),
+    )
+    manager = make_manager(
+        ProviderConfig(
+            max_attempts=2,
+            backoff_base_seconds=0,
+            backoff_jitter=0,
+        ),
+        completions,
+    )
+
+    result = manager.generate(make_request(), "test-key")
+
+    assert completions.calls == 2
+    assert result.retry_count == 1
+    assert result.provider == "groq"
+
+
+def test_daily_quota_is_not_retried():
+    completions = FakeCompletions(
+        failures=1,
+        status_code=429,
+        body=(
+            "Rate limit reached on tokens per day (TPD): Limit 200000, "
+            "Used 200000."
+        ),
+    )
+    manager = make_manager(
+        ProviderConfig(
+            max_attempts=3,
+            backoff_base_seconds=0,
+            backoff_jitter=0,
+        ),
+        completions,
+    )
+
+    with pytest.raises(ProviderError) as excinfo:
+        manager.generate(make_request(), "test-key")
+
+    assert excinfo.value.category == "quota_exhausted"
+    assert completions.calls == 1
+
+
+def test_rate_limit_retry_is_bounded_by_max_attempts():
+    completions = FakeCompletions(
+        failures=10,
+        status_code=429,
+        body=(
+            "Rate limit reached on tokens per minute (TPM): Limit 8000. "
+            "Please try again in 0.01s."
+        ),
+    )
+    manager = make_manager(
+        ProviderConfig(
+            max_attempts=2,
+            backoff_base_seconds=0,
+            backoff_jitter=0,
+        ),
+        completions,
+    )
+
+    with pytest.raises(ProviderError) as excinfo:
+        manager.generate(make_request(), "test-key")
+
+    assert excinfo.value.category == "rate_limit"
+    assert excinfo.value.retry_count == 1
+    assert completions.calls == 2

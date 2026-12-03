@@ -15,6 +15,7 @@ import { PaperLibraryItem } from '../../types/api';
 
 interface LibraryViewProps {
   onAskAboutPaper: (question: string) => void;
+  onExtractPaper?: (paperId: string) => void;
   refreshKey?: number;
 }
 
@@ -30,7 +31,11 @@ function formatCharacters(count: number): string {
   return String(count);
 }
 
-export const LibraryView: React.FC<LibraryViewProps> = ({ onAskAboutPaper, refreshKey = 0 }) => {
+export const LibraryView: React.FC<LibraryViewProps> = ({
+  onAskAboutPaper,
+  onExtractPaper,
+  refreshKey = 0,
+}) => {
   const [papers, setPapers] = useState<PaperLibraryItem[]>([]);
   const [totalChunks, setTotalChunks] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(true);
@@ -201,15 +206,28 @@ export const LibraryView: React.FC<LibraryViewProps> = ({ onAskAboutPaper, refre
                     <span className="font-mono text-[11px] truncate">{paper.filename}</span>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => onAskAboutPaper(sampleQuery)}
-                    className="inline-flex items-center space-x-1.5 text-xs text-gold-400 hover:text-gold-200 hover:underline"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Ask about this paper</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex flex-wrap items-center gap-4">
+                    {onExtractPaper && (
+                      <button
+                        type="button"
+                        onClick={() => onExtractPaper(paper.paper_id)}
+                        className="inline-flex items-center space-x-1.5 text-xs text-gold-300 hover:text-gold-100 hover:underline"
+                      >
+                        <BookOpen className="w-3.5 h-3.5" />
+                        <span>Structured extract</span>
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onAskAboutPaper(sampleQuery)}
+                      className="inline-flex items-center space-x-1.5 text-xs text-gold-400 hover:text-gold-200 hover:underline"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Ask about this paper</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               </div>
             );

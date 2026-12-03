@@ -7,11 +7,13 @@ import {
   PapersResponse,
   RetrieveRequest,
   RetrieveResponse,
+  StructuredExtractionResponse,
   UploadPaperResponse,
 } from '../types/api';
 
-const API_BASE = '/api';
+const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '/api').replace(/\/$/, '');
 const QUICK_TIMEOUT_MS = 10000;
+const EXTRACT_TIMEOUT_MS = 180000;
 
 function quickSignal(): AbortSignal {
   const controller = new AbortController();
@@ -310,6 +312,55 @@ export const apiService = {
         'The response stream ended before a complete answer was received.',
         0
       );
+    }
+  },
+
+  /**
+   * Generate a validated structured research extraction for one approved paper.
+   */
+  async extractStructured(payload: {
+    paper_id: string;
+    top_k?: number;
+  }): Promise<StructuredExtractionResponse> {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(
+      () => controller.abort(),
+      EXTRACT_TIMEOUT_MS
+    );
+
+    try {
+      const response = await fetch(`${API_BASE}/extract/structured`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          paper_id: payload.paper_id,
+          top_k: payload.top_k ?? 6,
+        }),
+        signal: controller.signal,
+      });
+      return await handleResponse<StructuredExtractionResponse>(response);
+    } catch (err: unknown) {
+      if (err instanceof ApiError) throw err;
+      if (
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        throw new ApiError(
+          'The structured extraction timed out. The provider did not respond in time.',
+          504,
+          err
+        );
+      }
+      throw new ApiError(
+        'Failed to reach The Relay backend service. Ensure the API is running.',
+        0,
+        err
+      );
+    } finally {
+      window.clearTimeout(timeout);
     }
   },
 

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Header } from './components/layout/Header';
 import { Sidebar } from './components/layout/Sidebar';
 import { ChatView } from './components/views/ChatView';
+import { ExtractorView } from './components/views/ExtractorView';
 import { SearchView } from './components/views/SearchView';
 import { LibraryView } from './components/views/LibraryView';
 import { UploadPapersView } from './components/views/UploadPapersView';
@@ -28,6 +29,7 @@ export const App: React.FC = () => {
 
   // Corpus refresh coordination between Upload, Library, Sidebar, and Header
   const [libraryRefreshKey, setLibraryRefreshKey] = useState<number>(0);
+  const [extractPaperId, setExtractPaperId] = useState<string | null>(null);
 
   // Load real backend health on mount
   const checkHealth = useCallback(async () => {
@@ -165,6 +167,11 @@ export const App: React.FC = () => {
     handleSendMessage(sampleQuery, 'ask', 5);
   };
 
+  const handleExtractPaper = (paperId: string) => {
+    setExtractPaperId(paperId);
+    setActiveTab('extract');
+  };
+
   return (
     <div className="h-screen w-screen flex flex-col bg-obsidian-950 text-vellum-100 overflow-hidden font-sans">
       {/* Top Academic Header */}
@@ -194,11 +201,16 @@ export const App: React.FC = () => {
             />
           )}
 
+          {activeTab === 'extract' && (
+            <ExtractorView initialPaperId={extractPaperId} />
+          )}
+
           {activeTab === 'search' && <SearchView />}
 
           {activeTab === 'library' && (
             <LibraryView
               onAskAboutPaper={handleAskAboutPaper}
+              onExtractPaper={handleExtractPaper}
               refreshKey={libraryRefreshKey}
             />
           )}

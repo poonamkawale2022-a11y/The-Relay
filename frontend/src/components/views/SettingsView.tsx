@@ -33,7 +33,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ health, onRefreshHea
       health?.provider?.standin_model ??
       'stand-in-relay-v1'
     : health?.model ?? 'openai/gpt-oss-20b';
-  const appVersion = health?.app_version ?? '1.2.0';
+  const appVersion = health?.app_version ?? '1.3.0';
   const gatewayPath = `${window.location.origin}/api`;
 
   const loadOps = useCallback(async () => {

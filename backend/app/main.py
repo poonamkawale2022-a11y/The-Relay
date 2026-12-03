@@ -17,6 +17,7 @@ from groq import AsyncGroq, Groq
 import httpx
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -44,6 +45,13 @@ from app.services.runtime import (
     QueueFullError,
     QueueTimeoutError,
 )
+from app.services.structured_extraction import (
+    StructuredExtractionError,
+    StructuredResearch,
+    build_extraction_messages,
+    parse_structured_response,
+    validate_extraction_grounding,
+)
 
 
 # --------------------------------------------------
@@ -57,6 +65,16 @@ load_dotenv(PROJECT_ROOT / ".env")
 CHUNKS_PATH = PROJECT_ROOT / "data" / "chunks.json"
 
 MODEL_NAME = "openai/gpt-oss-20b"
+
+STRUCTURED_DEFAULT_TOP_K = 6
+STRUCTURED_TPM_LIMIT = 8000
+STRUCTURED_TOKEN_SAFETY_MARGIN = 800
+STRUCTURED_REQUEST_TOKEN_BUDGET = (
+    STRUCTURED_TPM_LIMIT - STRUCTURED_TOKEN_SAFETY_MARGIN
+)
+STRUCTURED_MIN_COMPLETION_TOKENS = 2500
+STRUCTURED_MAX_COMPLETION_TOKENS = 4096
+STRUCTURED_TOKEN_ESTIMATE_CHARS = 4
 
 MAX_UPLOAD_BYTES = MAX_FILE_SIZE
 
@@ -127,7 +145,35 @@ tool_registry = ToolRegistry()
 app = FastAPI(
     title="The Relay API",
     description="Research assistant backend for three selected papers.",
-    version="1.2.0",
+    version="1.3.0",
+)
+
+allowed_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "RELAY_ALLOWED_ORIGINS",
+        (
+            "http://localhost:5173,http://127.0.0.1:5173,"
+            "http://localhost:4173,http://127.0.0.1:4173"
+        ),
+    ).split(",")
+    if origin.strip()
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=[
+        "X-Request-ID",
+        "X-Relay-Provider",
+        "X-Relay-Fallback",
+        "X-Relay-Queue-Wait-Ms",
+        "X-Relay-Retry-Count",
+        "Retry-After",
+    ],
 )
 
 # --------------------------------------------------
@@ -137,6 +183,15 @@ app = FastAPI(
 class RetrieveRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     top_k: int = Field(default=5, ge=1, le=20)
+
+
+class StructuredExtractRequest(BaseModel):
+    paper_id: str = Field(min_length=1, max_length=200)
+    top_k: int = Field(
+        default=STRUCTURED_DEFAULT_TOP_K,
+        ge=1,
+        le=20,
+    )
 
 
 # --------------------------------------------------
@@ -477,6 +532,171 @@ def _retrieve_evidence(question, top_k, current_retriever):
     return _approved_results(tool_result.results)
 
 
+_STRUCTURED_EXTRACTION_FOCI = (
+    "research problem motivation objective",
+    "methodology approach architecture training",
+    "key contributions main results",
+    "limitations shortcomings future work",
+)
+
+
+def _paper_title_for(paper_id, current_chunks):
+    for chunk in current_chunks:
+        if chunk.paper_id == paper_id:
+            return chunk.title
+    return None
+
+
+def _retrieve_paper_evidence(
+    paper_id,
+    paper_title,
+    top_k,
+    current_retriever,
+):
+    candidates = {}
+    search_k = max(top_k, 8)
+
+    for focus in _STRUCTURED_EXTRACTION_FOCI:
+        query = f"{paper_title} {focus}"
+        try:
+            found = current_retriever.search(
+                query,
+                top_k=search_k,
+                max_per_paper=None,
+            )
+        except TypeError:
+            found = current_retriever.search(query, top_k=search_k)
+
+        for result in found:
+            if result.paper_id != paper_id:
+                continue
+            existing = candidates.get(result.chunk_id)
+            if existing is None or result.score > existing.score:
+                candidates[result.chunk_id] = result
+
+    ranked = sorted(
+        candidates.values(),
+        key=lambda result: (-result.score, result.chunk_id),
+    )
+    return ranked[:top_k]
+
+
+def _estimate_message_tokens(messages):
+    chars = sum(len(message.get("content", "")) for message in messages)
+    return max(
+        1,
+        (
+            chars
+            + STRUCTURED_TOKEN_ESTIMATE_CHARS
+            - 1
+        )
+        // STRUCTURED_TOKEN_ESTIMATE_CHARS,
+    )
+
+
+def _figure_completion_token_budget(estimated_prompt_tokens):
+    remaining = STRUCTURED_REQUEST_TOKEN_BUDGET - estimated_prompt_tokens
+    return max(
+        STRUCTURED_MIN_COMPLETION_TOKENS,
+        min(STRUCTURED_MAX_COMPLETION_TOKENS, remaining),
+    )
+
+
+def _fit_structured_results(paper_title, results):
+    selected = list(results)
+    prompt_token_budget = (
+        STRUCTURED_REQUEST_TOKEN_BUDGET - STRUCTURED_MIN_COMPLETION_TOKENS
+    )
+    while len(selected) > 1:
+        context, _ = prepare_evidence(selected)
+        messages = build_extraction_messages(paper_title, context)
+        estimated_prompt_tokens = _estimate_message_tokens(messages)
+        if estimated_prompt_tokens <= prompt_token_budget:
+            break
+        selected.pop()
+    return selected
+
+
+def _build_structured_request(paper_title, results):
+    results = _fit_structured_results(paper_title, results)
+    context, evidence_map = prepare_evidence(results)
+    evidence_items = [
+        EvidenceItem(
+            evidence_id=evidence_id,
+            text=item["text"],
+            title=item["title"],
+        )
+        for evidence_id, item in evidence_map.items()
+    ]
+    messages = build_extraction_messages(paper_title, context)
+    max_completion_tokens = _figure_completion_token_budget(
+        _estimate_message_tokens(messages)
+    )
+    request = ProviderRequest(
+        messages=messages,
+        evidence=evidence_items,
+        model=MODEL_NAME,
+        max_completion_tokens=max_completion_tokens,
+    )
+    return request, evidence_map
+
+
+def _evidence_payload(evidence_map):
+    return [
+        {
+            "evidence_id": evidence_id,
+            "chunk_id": item["chunk_id"],
+            "paper_id": item.get("paper_id"),
+            "source": item["title"],
+            "page": item["page_number"],
+            "score": item.get("score"),
+            "excerpt": " ".join(item["text"].split())[:500],
+        }
+        for evidence_id, item in evidence_map.items()
+    ]
+
+
+def _structured_error_response(
+    request_id,
+    *,
+    category,
+    message,
+    status_code,
+    details=None,
+    provider=None,
+    queue_wait_ms=0.0,
+    provider_result=None,
+):
+    _record_metrics(
+        request_id=request_id,
+        endpoint="/extract/structured",
+        outcome=category,
+        provider=provider,
+        queue_wait_ms=queue_wait_ms,
+        ttft_ms=getattr(provider_result, "ttft_ms", None),
+        total_ms=getattr(provider_result, "total_ms", None),
+        retry_count=getattr(provider_result, "retry_count", 0),
+        http_status=status_code,
+        error_category=category,
+        usage=getattr(provider_result, "usage", None),
+        fallback_used=getattr(provider_result, "fallback_used", False),
+    )
+    return JSONResponse(
+        status_code=status_code,
+        content={
+            "detail": message,
+            "error": {
+                "message": message,
+                "category": category,
+                "details": details or [],
+                "request_id": request_id,
+            },
+            "request_id": request_id,
+        },
+        headers={"X-Request-ID": request_id},
+    )
+
+
 def _build_provider_request(question, results):
     context, evidence_map = prepare_evidence(results)
     evidence_items = [
@@ -691,6 +911,8 @@ def _record_metrics(
 
 
 def _provider_error_status(error: ProviderError) -> int:
+    if error.category == "request_too_large":
+        return 413
     if error.category in {"rate_limit", "quota_exhausted", "queue_full"}:
         return 429
     if error.category == "timeout":
@@ -717,6 +939,9 @@ def _provider_error_payload(error: ProviderError, request_id: str) -> dict:
         "quota_exhausted": error.quota_exhausted,
         "provider": error.provider,
         "status_code": error.status_code,
+        "limit_scope": error.limit_scope,
+        "provider_code": error.provider_code,
+        "retry_count": error.retry_count,
     }
 
 
@@ -736,7 +961,7 @@ def _provider_error_response(
         queue_wait_ms=queue_wait_ms,
         ttft_ms=None,
         total_ms=None,
-        retry_count=0,
+        retry_count=error.retry_count,
         http_status=status_code,
         error_category=error.category,
         usage=None,
@@ -1277,6 +1502,7 @@ async def ask_question_stream(
                             fallback_used=bool(data.get("fallback_used")),
                             http_status=data.get("http_status"),
                             error_category=data.get("error_category"),
+                            finish_reason=data.get("finish_reason"),
                             ttft_ms=data.get("ttft_ms"),
                             total_ms=float(data.get("total_ms") or 0.0),
                             usage=data.get("usage"),
@@ -1405,7 +1631,299 @@ async def ask_question_stream(
 
 
 # --------------------------------------------------
-# 11. PDF UPLOAD ENDPOINT
+# 11. STRUCTURED RESEARCH EXTRACTION ENDPOINT
+# --------------------------------------------------
+
+@app.post("/extract/structured")
+async def extract_structured(
+    request: StructuredExtractRequest,
+    http_request: Request,
+    response: Response,
+):
+    request_id = _request_id(http_request)
+    paper_id = request.paper_id.strip()
+
+    if paper_id not in APPROVED_PAPER_IDS:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"Unknown paper identifier: {paper_id}. "
+                "Select one of the approved research papers."
+            ),
+        )
+
+    started = time.perf_counter()
+
+    with index_lock:
+        current_retriever = retriever
+        current_chunks = list(chunks)
+
+    paper_title = _paper_title_for(paper_id, current_chunks)
+
+    if not paper_title:
+        raise HTTPException(
+            status_code=503,
+            detail="The requested paper is not available in the retrieval index.",
+        )
+
+    results = _retrieve_paper_evidence(
+        paper_id,
+        paper_title,
+        request.top_k,
+        current_retriever,
+    )
+
+    retrieval_metadata = {
+        "paper_id": paper_id,
+        "paper_title": paper_title,
+        "retrieved_chunks": len(results),
+        "top_k": request.top_k,
+        "queries": [
+            f"{paper_title} {focus}"
+            for focus in _STRUCTURED_EXTRACTION_FOCI
+        ],
+    }
+
+    if not results:
+        _record_metrics(
+            request_id=request_id,
+            endpoint="/extract/structured",
+            outcome="insufficient_evidence",
+            provider=None,
+            queue_wait_ms=0.0,
+            ttft_ms=None,
+            total_ms=round((time.perf_counter() - started) * 1000, 2),
+            retry_count=0,
+            http_status=200,
+            error_category=None,
+            usage=None,
+            fallback_used=False,
+        )
+        response.headers["X-Relay-Provider"] = "none"
+        response.headers["X-Relay-Fallback"] = "false"
+        response.headers["X-Relay-Queue-Wait-Ms"] = "0"
+        response.headers["X-Relay-Retry-Count"] = "0"
+        return {
+            "status": "insufficient_evidence",
+            "paper_id": paper_id,
+            "paper_title": paper_title,
+            "extraction": None,
+            "message": (
+                "No evidence for the selected paper was retrieved. "
+                "No structured extraction was generated."
+            ),
+            "metadata": {
+                **retrieval_metadata,
+                "model": MODEL_NAME,
+                "provider": None,
+                "evidence_count": 0,
+                "evidence_ids": [],
+                "request_id": request_id,
+                "total_ms": round(
+                    (time.perf_counter() - started) * 1000, 2
+                ),
+            },
+            "evidence": [],
+        }
+
+    api_key = os.getenv("GROQ_API_KEY")
+
+    if provider_manager.primary_provider == "groq" and not api_key:
+        error = ProviderError(
+            "Groq API key is missing.",
+            category="auth",
+            retryable=False,
+            status_code=503,
+            provider="groq",
+        )
+        return _provider_error_response(
+            error, request_id, endpoint="/extract/structured"
+        )
+
+    provider_request, evidence_map = _build_structured_request(
+        paper_title, results
+    )
+
+    queue_wait_ms = 0.0
+    ticket = None
+
+    try:
+        ticket = await request_admission.acquire(request_id)
+        queue_wait_ms = ticket.queue_wait_ms
+    except QueueFullError as exc:
+        error = ProviderError(
+            str(exc),
+            category="queue_full",
+            retryable=True,
+            status_code=429,
+            retry_after=exc.retry_after,
+            provider=provider_manager.primary_provider,
+        )
+        return _provider_error_response(
+            error, request_id, endpoint="/extract/structured"
+        )
+    except QueueTimeoutError as exc:
+        error = ProviderError(
+            str(exc),
+            category="queue_timeout",
+            retryable=True,
+            status_code=503,
+            retry_after=exc.retry_after,
+            provider=provider_manager.primary_provider,
+        )
+        return _provider_error_response(
+            error, request_id, endpoint="/extract/structured"
+        )
+
+    deadline = time.monotonic() + provider_config.request_timeout_seconds
+    provider_result = None
+
+    try:
+        try:
+            provider_result = await asyncio.wait_for(
+                asyncio.to_thread(
+                    provider_manager.generate,
+                    provider_request,
+                    api_key,
+                    deadline,
+                ),
+                timeout=provider_config.request_timeout_seconds + 5.0,
+            )
+        except asyncio.TimeoutError:
+            error = ProviderError(
+                "Structured extraction timed out while waiting for the provider.",
+                category="timeout",
+                retryable=False,
+                status_code=504,
+                provider=provider_manager.primary_provider,
+            )
+            return _provider_error_response(
+                error,
+                request_id,
+                endpoint="/extract/structured",
+                queue_wait_ms=queue_wait_ms,
+            )
+        except ProviderError as error:
+            return _provider_error_response(
+                error,
+                request_id,
+                endpoint="/extract/structured",
+                queue_wait_ms=queue_wait_ms,
+            )
+        except Exception as error:
+            provider_error = classify_exception(
+                error, provider=provider_manager.primary_provider
+            )
+            return _provider_error_response(
+                provider_error,
+                request_id,
+                endpoint="/extract/structured",
+                queue_wait_ms=queue_wait_ms,
+            )
+    finally:
+        if ticket is not None:
+            await request_admission.release()
+
+    if provider_result.finish_reason == "length":
+        return _structured_error_response(
+            request_id,
+            category="truncated_model_response",
+            message=(
+                "The model response hit the completion token limit before "
+                "the structured JSON was complete. The partial output was "
+                "rejected."
+            ),
+            status_code=502,
+            details=[
+                {
+                    "finish_reason": provider_result.finish_reason,
+                    "completion_tokens": (
+                        (provider_result.usage or {}).get("completion_tokens")
+                    ),
+                    "max_completion_tokens": (
+                        provider_request.max_completion_tokens
+                    ),
+                }
+            ],
+            provider=provider_result.provider,
+            queue_wait_ms=queue_wait_ms,
+            provider_result=provider_result,
+        )
+
+    try:
+        extraction = parse_structured_response(provider_result.answer)
+        extraction, grounding = validate_extraction_grounding(
+            extraction,
+            evidence_map,
+            paper_title,
+        )
+    except StructuredExtractionError as exc:
+        return _structured_error_response(
+            request_id,
+            category=exc.category,
+            message=str(exc),
+            status_code=502,
+            details=exc.details,
+            provider=provider_result.provider,
+            queue_wait_ms=queue_wait_ms,
+            provider_result=provider_result,
+        )
+
+    metadata = {
+        **retrieval_metadata,
+        "model": provider_result.model,
+        "provider": provider_result.provider,
+        "finish_reason": provider_result.finish_reason,
+        "evidence_count": len(evidence_map),
+        "evidence_ids": list(evidence_map.keys()),
+        "validated_evidence_ids": grounding["evidence_ids"],
+        "source_corrections": grounding["source_corrections"],
+        "title_normalized": grounding["title_normalized"],
+        "request_id": request_id,
+        "fallback_used": provider_result.fallback_used,
+        "retry_count": provider_result.retry_count,
+        "queue_wait_ms": queue_wait_ms,
+        "ttft_ms": provider_result.ttft_ms,
+        "total_ms": provider_result.total_ms,
+        "usage": provider_result.usage,
+    }
+
+    _record_metrics(
+        request_id=request_id,
+        endpoint="/extract/structured",
+        outcome="success",
+        provider=provider_result.provider,
+        queue_wait_ms=queue_wait_ms,
+        ttft_ms=provider_result.ttft_ms,
+        total_ms=provider_result.total_ms,
+        retry_count=provider_result.retry_count,
+        http_status=200,
+        error_category=None,
+        usage=provider_result.usage,
+        fallback_used=provider_result.fallback_used,
+    )
+
+    response.headers["X-Relay-Provider"] = provider_result.provider
+    response.headers["X-Relay-Fallback"] = str(
+        provider_result.fallback_used
+    ).lower()
+    response.headers["X-Relay-Queue-Wait-Ms"] = str(queue_wait_ms)
+    response.headers["X-Relay-Retry-Count"] = str(
+        provider_result.retry_count
+    )
+
+    return {
+        "status": "success",
+        "paper_id": paper_id,
+        "paper_title": paper_title,
+        "extraction": extraction.model_dump(),
+        "metadata": metadata,
+        "evidence": _evidence_payload(evidence_map),
+    }
+
+
+# --------------------------------------------------
+# 12. PDF UPLOAD ENDPOINT
 # --------------------------------------------------
 
 def _format_size_limit(limit: int) -> str:

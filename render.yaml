@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: the-relay-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --app-dir backend
+    healthCheckPath: /health
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: RELAY_ALLOWED_ORIGINS
+        sync: false
+      - key: RELAY_MAX_CONCURRENT_REQUESTS
+        value: "4"
+      - key: RELAY_MAX_QUEUE_SIZE
+        value: "20"
+      - key: RELAY_REQUEST_TIMEOUT_SECONDS
+        value: "120"

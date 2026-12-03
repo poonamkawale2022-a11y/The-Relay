@@ -26,7 +26,7 @@ export const Header: React.FC<HeaderProps> = ({
           <div className="flex items-center space-x-2">
             <h1 className="text-lg font-bold font-serif tracking-wider text-vellum-50">THE RELAY</h1>
             <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded border border-gold-600/30 bg-gold-900/20 text-gold-400">
-              v1.2.0
+              v1.3.0
             </span>
           </div>
           <p className="text-xs text-vellum-400 tracking-wide font-sans">

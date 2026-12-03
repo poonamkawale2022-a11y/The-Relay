@@ -192,9 +192,72 @@ export interface OpsSummaryResponse {
   };
 }
 
+export interface StructuredSupportingEvidence {
+  claim: string;
+  evidence_id: string;
+  source: string;
+}
+
+export interface StructuredResearch {
+  paper_title: string;
+  research_problem: string;
+  methodology: string;
+  key_contributions: string[];
+  limitations: string[];
+  supporting_evidence: StructuredSupportingEvidence[];
+}
+
+export interface StructuredEvidenceRecord {
+  evidence_id: string;
+  chunk_id: string;
+  paper_id?: string;
+  source: string;
+  page: number;
+  score?: number;
+  excerpt: string;
+}
+
+export interface StructuredExtractionMetadata {
+  paper_id: string;
+  paper_title: string;
+  retrieved_chunks: number;
+  top_k: number;
+  queries: string[];
+  model: string;
+  provider: string | null;
+  evidence_count: number;
+  evidence_ids: string[];
+  validated_evidence_ids?: string[];
+  source_corrections?: number;
+  title_normalized?: boolean;
+  request_id: string;
+  fallback_used?: boolean;
+  retry_count?: number;
+  queue_wait_ms?: number;
+  ttft_ms?: number | null;
+  total_ms?: number;
+  usage?: TokenUsage | null;
+}
+
+export interface StructuredExtractionResponse {
+  status: 'success' | 'insufficient_evidence';
+  paper_id: string;
+  paper_title: string;
+  extraction: StructuredResearch | null;
+  message?: string;
+  metadata: StructuredExtractionMetadata;
+  evidence: StructuredEvidenceRecord[];
+}
+
 export type QueryMode = 'ask' | 'retrieve';
 
-export type NavigationTab = 'chat' | 'library' | 'upload' | 'search' | 'settings';
+export type NavigationTab =
+  | 'chat'
+  | 'extract'
+  | 'library'
+  | 'upload'
+  | 'search'
+  | 'settings';
 
 export interface ChatMessage {
   id: string;

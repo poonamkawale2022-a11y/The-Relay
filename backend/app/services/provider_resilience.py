@@ -5,6 +5,7 @@ from collections import deque
 import json
 import os
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -155,6 +156,7 @@ class ProviderResult:
     fallback_used: bool = False
     http_status: int | None = 200
     error_category: str | None = None
+    finish_reason: str | None = None
     ttft_ms: float | None = None
     total_ms: float = 0.0
     usage: dict[str, int | None] | None = None
@@ -168,6 +170,7 @@ class ProviderResult:
             "fallback_used": self.fallback_used,
             "http_status": self.http_status,
             "error_category": self.error_category,
+            "finish_reason": self.finish_reason,
             "ttft_ms": self.ttft_ms,
             "total_ms": self.total_ms,
             "usage": self.usage,
@@ -191,6 +194,9 @@ class ProviderError(Exception):
         retry_after: float | None = None,
         quota_exhausted: bool = False,
         provider: str | None = None,
+        limit_scope: str | None = None,
+        provider_code: str | None = None,
+        retry_count: int = 0,
     ):
         super().__init__(message)
         self.category = category
@@ -199,6 +205,9 @@ class ProviderError(Exception):
         self.retry_after = retry_after
         self.quota_exhausted = quota_exhausted
         self.provider = provider
+        self.limit_scope = limit_scope
+        self.provider_code = provider_code
+        self.retry_count = retry_count
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -209,6 +218,9 @@ class ProviderError(Exception):
             "retry_after": self.retry_after,
             "quota_exhausted": self.quota_exhausted,
             "provider": self.provider,
+            "limit_scope": self.limit_scope,
+            "provider_code": self.provider_code,
+            "retry_count": self.retry_count,
         }
 
 
@@ -228,6 +240,16 @@ def _header_value(headers: Any, name: str) -> str | None:
     except Exception:
         pass
     return None
+
+
+_DURATION_PART_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(h|m|s)",
+    flags=re.IGNORECASE,
+)
+_RETRY_IN_RE = re.compile(
+    r"try again in\s+(\d+(?:\.\d+)?\s*[hms](?:\s*\d+(?:\.\d+)?\s*[hms])*)",
+    flags=re.IGNORECASE,
+)
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -251,6 +273,25 @@ def parse_retry_after(value: str | None) -> float | None:
         return None
 
 
+def _parse_duration_seconds(value: str) -> float | None:
+    total = 0.0
+    matched = False
+    multipliers = {"h": 3600.0, "m": 60.0, "s": 1.0}
+    for amount, unit in _DURATION_PART_RE.findall(value):
+        matched = True
+        total += float(amount) * multipliers[unit.lower()]
+    if not matched:
+        return None
+    return max(0.0, min(300.0, total))
+
+
+def _body_retry_after(body_text: str) -> float | None:
+    match = _RETRY_IN_RE.search(body_text)
+    if not match:
+        return None
+    return _parse_duration_seconds(match.group(1))
+
+
 def _error_body_text(error: Exception) -> str:
     body = getattr(error, "body", None)
     if body is None:
@@ -262,19 +303,68 @@ def _error_body_text(error: Exception) -> str:
             body = json.dumps(body, ensure_ascii=True)
         except Exception:
             body = str(body)
-    return str(body)[:1200]
+    return str(body)[:2000]
 
 
+def _provider_error_code(error: Exception) -> str | None:
+    body = getattr(error, "body", None)
+    if isinstance(body, dict):
+        error_body = body.get("error")
+        if isinstance(error_body, dict):
+            code = error_body.get("code")
+            if code is not None:
+                return str(code)[:80]
+        code = body.get("code")
+        if code is not None:
+            return str(code)[:80]
+    match = re.search(
+        r'"code"\s*:\s*"([^"]{1,80})"',
+        _error_body_text(error),
+        flags=re.IGNORECASE,
+    )
+    return match.group(1) if match else None
+
+
+def _contains_any(text: str, markers: tuple[str, ...]) -> bool:
+    return any(marker in text for marker in markers)
+
+
+_DAILY_TOKEN_MARKERS = (
+    "tokens per day",
+    "(tpd)",
+    "tokens/day",
+    "token quota per day",
+)
+_DAILY_REQUEST_MARKERS = (
+    "requests per day",
+    "(rpd)",
+    "requests/day",
+    "request quota per day",
+)
 _DAILY_QUOTA_MARKERS = (
     "daily",
     "per day",
-    "tokens per day",
-    "requests per day",
     "insufficient_quota",
     "quota exceeded",
     "quota has been exceeded",
-    "billing",
-    "credit balance",
+)
+_MINUTE_TOKEN_MARKERS = (
+    "tokens per minute",
+    "(tpm)",
+    "tokens/minute",
+    "token quota per minute",
+)
+_MINUTE_REQUEST_MARKERS = (
+    "requests per minute",
+    "(rpm)",
+    "requests/minute",
+    "request quota per minute",
+)
+_REQUEST_TOO_LARGE_MARKERS = (
+    "request too large",
+    "payload too large",
+    "content too large",
+    "reduce your message size",
 )
 
 
@@ -287,13 +377,62 @@ def classify_exception(error: Exception, provider: str | None = None) -> Provide
     if status_code is None and response is not None:
         status_code = getattr(response, "status_code", None)
     headers = getattr(response, "headers", None)
-    retry_after = parse_retry_after(_header_value(headers, "retry-after"))
+    header_retry_after = parse_retry_after(_header_value(headers, "retry-after"))
     body_text = _error_body_text(error)
+    body_retry_after = _body_retry_after(body_text)
+    retry_after = (
+        header_retry_after
+        if header_retry_after is not None
+        else body_retry_after
+    )
     lower = body_text.lower()
     name = type(error).__name__.lower()
+    provider_code = _provider_error_code(error)
+
+    if status_code == 413 or (
+        status_code == 429
+        and _contains_any(lower, _REQUEST_TOO_LARGE_MARKERS)
+    ):
+        return ProviderError(
+            (
+                "Provider rejected the request because it exceeds the "
+                "token-per-minute budget."
+            ),
+            category="request_too_large",
+            retryable=False,
+            status_code=status_code,
+            retry_after=retry_after,
+            provider=provider,
+            limit_scope="tpm",
+            provider_code=provider_code,
+        )
 
     if status_code == 429:
-        if any(marker in lower for marker in _DAILY_QUOTA_MARKERS):
+        if _contains_any(lower, _DAILY_TOKEN_MARKERS):
+            return ProviderError(
+                "Provider daily token quota is exhausted.",
+                category="quota_exhausted",
+                retryable=False,
+                status_code=status_code,
+                retry_after=retry_after,
+                quota_exhausted=True,
+                provider=provider,
+                limit_scope="tpd",
+                provider_code=provider_code,
+            )
+        if _contains_any(lower, _DAILY_REQUEST_MARKERS):
+            return ProviderError(
+                "Provider daily request quota is exhausted.",
+                category="quota_exhausted",
+                retryable=False,
+                status_code=status_code,
+                retry_after=retry_after,
+                quota_exhausted=True,
+                provider=provider,
+                limit_scope="rpd",
+                provider_code=provider_code,
+            )
+        if _contains_any(lower, _DAILY_QUOTA_MARKERS):
             return ProviderError(
                 "Provider daily quota is exhausted.",
                 category="quota_exhausted",
@@ -302,6 +441,30 @@ def classify_exception(error: Exception, provider: str | None = None) -> Provide
                 retry_after=retry_after,
                 quota_exhausted=True,
                 provider=provider,
+                limit_scope="daily",
+                provider_code=provider_code,
+            )
+        if _contains_any(lower, _MINUTE_TOKEN_MARKERS):
+            return ProviderError(
+                "Provider tokens-per-minute rate limit reached.",
+                category="rate_limit",
+                retryable=True,
+                status_code=status_code,
+                retry_after=retry_after,
+                provider=provider,
+                limit_scope="tpm",
+                provider_code=provider_code,
+            )
+        if _contains_any(lower, _MINUTE_REQUEST_MARKERS):
+            return ProviderError(
+                "Provider requests-per-minute rate limit reached.",
+                category="rate_limit",
+                retryable=True,
+                status_code=status_code,
+                retry_after=retry_after,
+                provider=provider,
+                limit_scope="rpm",
+                provider_code=provider_code,
             )
         return ProviderError(
             "Provider rate limit reached.",
@@ -310,6 +473,7 @@ def classify_exception(error: Exception, provider: str | None = None) -> Provide
             status_code=status_code,
             retry_after=retry_after,
             provider=provider,
+            provider_code=provider_code,
         )
 
     if status_code in {401, 403}:
@@ -320,6 +484,7 @@ def classify_exception(error: Exception, provider: str | None = None) -> Provide
             status_code=status_code,
             retry_after=retry_after,
             provider=provider,
+            provider_code=provider_code,
         )
 
     if status_code in {400, 404, 409, 422}:
@@ -330,6 +495,18 @@ def classify_exception(error: Exception, provider: str | None = None) -> Provide
             status_code=status_code,
             retry_after=retry_after,
             provider=provider,
+            provider_code=provider_code,
+        )
+
+    if status_code in {498, 499}:
+        return ProviderError(
+            "Provider capacity is temporarily unavailable.",
+            category="server_error",
+            retryable=True,
+            status_code=status_code,
+            retry_after=retry_after,
+            provider=provider,
+            provider_code=provider_code,
         )
 
     if status_code is not None and 500 <= status_code <= 599:
@@ -340,6 +517,7 @@ def classify_exception(error: Exception, provider: str | None = None) -> Provide
             status_code=status_code,
             retry_after=retry_after,
             provider=provider,
+            provider_code=provider_code,
         )
 
     if status_code == 408 or "timeout" in name or "timed out" in lower:
@@ -350,6 +528,7 @@ def classify_exception(error: Exception, provider: str | None = None) -> Provide
             status_code=status_code or 504,
             retry_after=retry_after,
             provider=provider,
+            provider_code=provider_code,
         )
 
     if (
@@ -365,6 +544,7 @@ def classify_exception(error: Exception, provider: str | None = None) -> Provide
             status_code=status_code or 503,
             retry_after=retry_after,
             provider=provider,
+            provider_code=provider_code,
         )
 
     return ProviderError(
@@ -374,6 +554,7 @@ def classify_exception(error: Exception, provider: str | None = None) -> Provide
         status_code=status_code,
         retry_after=retry_after,
         provider=provider,
+        provider_code=provider_code,
     )
 
 
@@ -696,7 +877,9 @@ class ProviderManager:
             max_completion_tokens=request.max_completion_tokens,
             stream=False,
         )
-        answer = response.choices[0].message.content or ""
+        choice = response.choices[0]
+        answer = choice.message.content or ""
+        finish_reason = getattr(choice, "finish_reason", None)
         if not answer.strip():
             raise ProviderError(
                 "Provider returned an empty answer.",
@@ -721,6 +904,7 @@ class ProviderManager:
             fallback_used=False,
             http_status=200,
             error_category=None,
+            finish_reason=finish_reason,
             ttft_ms=None,
             total_ms=round((time.perf_counter() - started) * 1000, 2),
             usage=usage_dict,
@@ -749,6 +933,7 @@ class ProviderManager:
                     result.retry_count = max(0, attempt - 1)
                     return result
                 except ProviderError as error:
+                    error.retry_count = max(0, attempt - 1)
                     last_error = error
                     if (
                         not error.retryable
@@ -812,6 +997,7 @@ class ProviderManager:
                 return result
             except Exception as exc:
                 error = classify_exception(exc, provider="groq")
+                error.retry_count = max(0, attempt - 1)
                 last_error = error
                 if not error.retryable or attempt >= self.config.max_attempts:
                     break
@@ -828,7 +1014,7 @@ class ProviderManager:
                 status_code=502,
                 provider="groq",
             )
-        if last_error.category not in {"invalid_request", "circuit_open"}:
+        if last_error.category in {"server_error", "timeout", "connection"}:
             self.breaker.record_failure()
         if self._fallback_allowed(last_error):
             return self._fallback_result(request, last_error)
@@ -1061,9 +1247,15 @@ class ProviderManager:
                 return
             except Exception as exc:
                 error = classify_exception(exc, provider="groq")
+                error.retry_count = max(0, attempt - 1)
                 last_error = error
                 if token_seen:
-                    self.breaker.record_failure()
+                    if error.category in {
+                        "server_error",
+                        "timeout",
+                        "connection",
+                    }:
+                        self.breaker.record_failure()
                     yield ProviderStreamEvent("error", error.to_dict())
                     return
                 if not error.retryable or attempt >= self.config.max_attempts:
@@ -1093,7 +1285,7 @@ class ProviderManager:
                 status_code=502,
                 provider="groq",
             )
-        if last_error.category not in {"invalid_request", "circuit_open"}:
+        if last_error.category in {"server_error", "timeout", "connection"}:
             self.breaker.record_failure()
         if self._fallback_allowed(last_error):
             yield ProviderStreamEvent(

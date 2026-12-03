@@ -9,6 +9,7 @@ import {
   Cpu,
   Layers,
   Loader2,
+  FileText,
 } from 'lucide-react';
 import { apiService } from '../../services/api';
 import { HealthResponse, NavigationTab, PaperLibraryItem } from '../../types/api';
@@ -31,6 +32,11 @@ const navItems: NavItem[] = [
     id: 'chat',
     label: 'Chat & Synthesis',
     icon: MessageSquare,
+  },
+  {
+    id: 'extract',
+    label: 'Structured Extract',
+    icon: FileText,
   },
   {
     id: 'search',
